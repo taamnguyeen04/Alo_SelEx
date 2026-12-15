@@ -18,7 +18,7 @@ from data.get_datasets import get_datasets, get_class_splits
 from methods.clustering.faster_mix_k_means_pytorch import K_Means as SemiSupKMeans
 from project_utils.cluster_utils import cluster_acc, np, linear_assignment
 
-device = torch.device('cuda')
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')   # selex-prototail-v1: importable on CPU
 from tqdm import tqdm
 from config import feature_extract_dir, dataset_configs
 

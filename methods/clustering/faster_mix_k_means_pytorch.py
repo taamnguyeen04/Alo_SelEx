@@ -173,7 +173,7 @@ class K_Means:
 
     def fit_mix_once(self, u_feats, l_feats, l_targets, random_state):
 
-        device = torch.device('cuda')
+        device = u_feats.device   # selex-prototail-v1: was torch.device('cuda') (same on GPU; CPU tests need this)
 
         def supp_idxs(c):
             return l_targets.eq(c).nonzero().squeeze(1)

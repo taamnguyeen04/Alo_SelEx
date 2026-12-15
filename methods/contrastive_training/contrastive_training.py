@@ -33,6 +33,14 @@ from matplotlib import pyplot as plt
 from methods.clustering.faster_mix_k_means_pytorch import K_Means as SemiSupKMeans
 
 from kmeans_pytorch import kmeans
+import json
+import time
+from prototail.selex_bridge import uq_positions
+
+# selex-prototail-v1: module-level device (was only defined under __main__) so the
+# trainer is importable and runs on CPU for the smoke test; identical on GPU.
+device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+FIX_VERSION = 'selex-prototail-v1'
 
 # TODO: Debug
 import warnings
@@ -204,7 +212,8 @@ def info_nce_logits(features, confusion_factor, args,is_code=False):
     logits = logits / args.temperature
     return logits, labels, log_confs
 
-def train( projection_head, model, train_loader, test_loader, unlabelled_train_loader, merge_train_loader, args):
+def train( projection_head, model, train_loader, test_loader, unlabelled_train_loader, merge_train_loader, args,
+           plugin=None):
 
     optimizer = SGD(list(projection_head.parameters()) + list(model.parameters()), lr=args.lr, momentum=args.momentum,
                     weight_decay=args.weight_decay)
@@ -233,12 +242,19 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
     train_report_interval = args.train_report_interval
     prototype_extraction_interval=args.prototype_extraction_interval
     Distance=args.distance
+    best_stats = [float('nan')] * 3
+    use_parts = plugin is not None and plugin.use_parts
+    if plugin is not None:
+        plugin.maybe_estimate_pi(-1, model, args._train_all_test_loader, force=True)
+        plugin.init_pseudo(train_loader, model)
+    selex_unlab_weight = lambda L, U: L / (U + L)   # SelEx's own sampler weight (kept when pseudo samples are added)
 
     for epoch in range(args.epochs):
         loss_record = AverageMeter()
         train_acc_record = AverageMeter()
 
         loss_cons_record = AverageMeter()
+        pt_meters = {}
 
         with torch.no_grad():
             if epoch%prototype_extraction_interval==0:
@@ -249,6 +265,9 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
                     cluster_protos_list[i] = cluster_protos_list[i].to(device)
                     if Distance == 'cosine':
                         cluster_protos_list[i]=cluster_protos_list[i]/torch.norm(cluster_protos_list[i],dim=1).unsqueeze(1)
+                if plugin is not None:   # ProtoTail: stable novel ids + class-indexed global evidence
+                    plugin.on_prototypes(epoch, preds_ind_list, cluster_protos_list,
+                                         getattr(args, '_merge_mask_lab', None), getattr(args, '_merge_targets', None))
 
                 cluster_distances_list=[]
                 cluster_radius_list=[]
@@ -277,7 +296,13 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
             images = torch.cat(images, dim=0).to(device)
 
             # Extract features with base model
-            features = model(images)
+            if use_parts:
+                features, patch_tokens = plugin.features(model, images)   # same CLS as model(images)
+                cls_feats = features
+            else:
+                features = model(images)
+                cls_feats = features
+            pos_in_merge = uq_positions(uq_index, uq_idxs)   # was np.argsort(uq_index)[uq_idxs]: wrong for non-dense ids
 
             # Pass features through projection head
             features_1, features_2 = features.detach().chunk(2)
@@ -298,7 +323,7 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
                 n_unlabeled = args.num_unlabeled_classes
 
                 for i in range(min(len(preds_ind_list), 1 + epoch // 10)):   # level i enters the loss at epoch 10*i
-                    cluster_labels=(preds_ind_list[i][np.argsort(uq_index)[uq_idxs]]).clone()
+                    cluster_labels=(preds_ind_list[i][pos_in_merge]).clone()
                     cluster_indexer = F.one_hot(cluster_labels.long(), n_labeled +n_unlabeled ).float().T
                     n_labeled = max(int(n_labeled / 2), 1)
                     n_unlabeled = max(int(n_unlabeled / 2), 1)
@@ -362,7 +387,7 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
             dimension=semisup_con_feats.shape[-1]
             for i in range(min(len(preds_ind_list), 1 + epoch // 10)):   # level i enters the loss at epoch 10*i
                 sup_con_loss += sup_con_crit(semisup_con_feats[:, :, :int(dimension/2**(i+1))],
-                                             labels=preds_ind_list[i][np.argsort(uq_index)[uq_idxs]]) / 2**(i+1)
+                                             labels=preds_ind_list[i][pos_in_merge]) / 2**(i+1)
 
             # Total loss
             loss_in = (1 - args.sup_con_weight) * (contrastive_loss) + \
@@ -375,12 +400,28 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
 
             loss_cons_record.update(loss_in.item(), class_labels.size(0))
             loss = loss_in
+            if use_parts:   # ProtoTail auxiliary fused CE (+ gate binarization, + tail-aware capacity)
+                pt_loss, pt_logs = plugin.aux_loss(cls_feats, patch_tokens, class_labels, mask_lab)
+                loss = loss + pt_loss
+                for k_, v_ in pt_logs.items():
+                    pt_meters.setdefault(k_, AverageMeter()).update(v_, class_labels.size(0))
+            if plugin is not None and plugin.xce_on:   # dose control: labelled CE on global evidence only
+                x_loss, x_logs = plugin.xce_loss(cls_feats, class_labels, mask_lab)
+                loss = loss + x_loss
+                for k_, v_ in x_logs.items():
+                    pt_meters.setdefault(k_, AverageMeter()).update(v_, class_labels.size(0))
             loss_record.update(loss.item(), class_labels.size(0))
             optimizer.zero_grad()
+            if plugin is not None:
+                plugin.zero_grad()
             loss.backward()
             optimizer.step()
+            if plugin is not None:
+                plugin.step()
+                plugin.ema(epoch, class_labels, mask_lab)
 
-        print('Epoch: {} Avg Loss: {:.3f} | Constrastive: {:.3f} '.format(epoch, loss_record.avg, loss_cons_record.avg))
+        print('Epoch: {} Avg Loss: {:.3f} | Constrastive: {:.3f} '.format(epoch, loss_record.avg, loss_cons_record.avg)
+              + ''.join(f'| {k_} {m_.avg:.3f} ' for k_, m_ in pt_meters.items()), flush=True)
 
         Total_loss.append(loss_record.avg)
         Contrastive_loss.append(loss_cons_record.avg)
@@ -420,27 +461,30 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
 
         torch.save(projection_head.state_dict(), args.model_path[:-3] + '_proj_head.pt')
 
+        # selex-prototail-v1: SelEx picked "best" by Old accuracy on the disjoint TEST set. That is model
+        # selection on test labels -> kept only as a labelled ORACLE line; reported numbers = last epoch.
         if old_acc_test > best_test_acc_lab:
-
-            print(f'Best ACC on new Classes on disjoint test set: {new_acc_test:.4f}...')
-            #print('Best Train Accuracies: All {:.4f} | Old {:.4f} | New {:.4f}'.format(all_acc, old_acc, new_acc))
-            best_stats =[all_acc,old_acc,new_acc]
-            torch.save(model.state_dict(), args.model_path[:-3] + f'_best.pt')
-            print("model saved to {}.".format(args.model_path[:-3] + f'_best.pt'))
-
-            torch.save(projection_head.state_dict(), args.model_path[:-3] + f'_proj_head_best.pt')
-            torch.save(projection_head.state_dict(), args.model_path[:-3] + f'_label_head_best.pt')
-
+            best_stats = [all_acc, old_acc, new_acc]
             best_test_acc_lab = old_acc_test
             best_epoch = epoch
+            print(f'[ORACLE-BEST] test-Old {old_acc_test:.4f} at ep{epoch} (D_U {all_acc:.4f}/{old_acc:.4f}/'
+                  f'{new_acc:.4f}) -- selected with TEST labels, DO NOT REPORT')
+            if args.save_oracle_best:
+                torch.save(model.state_dict(), args.model_path[:-3] + f'_best.pt')
+                torch.save(projection_head.state_dict(), args.model_path[:-3] + f'_proj_head_best.pt')
 
-        print('Best Train Epochs:  {}'.format(best_epoch))
+        if plugin is not None:
+            plugin.end_epoch(epoch)
+            plugin.maybe_estimate_pi(epoch, model, args._train_all_test_loader)
+            train_loader = plugin.pseudo_step(epoch, train_loader, unlabelled_train_loader, args._lab_test_loader,
+                                              selex_unlab_weight)
+            torch.save(plugin.state_dict(), args.model_path[:-3] + '_prototail.pt')
 
 
 
     print('############# Final Reports #############')
-    print('Best Train Accuracies: All {:.4f} | Old {:.4f} | New {:.4f}'.format(best_stats[0], best_stats[1], best_stats[2]))
-    print('Best Train Epochs:  {} '.format(best_epoch))
+    print('[ORACLE-BEST] (test-selected, DO NOT REPORT) D_U All {:.4f} | Old {:.4f} | New {:.4f} at ep{}'.format(
+        best_stats[0], best_stats[1], best_stats[2], best_epoch))
     plot_a_loss(np.arange(0,int(args.epochs)),np.array(Total_loss), "Total")
     plot_a_loss(np.arange(0,int(args.epochs)),np.array(Contrastive_loss), "Contrastive")
 
@@ -520,7 +564,7 @@ def extract_labeled_protos(model, train_loader, args):
 
     for batch_idx, (images, label, uq_idx, mask_lab_) in enumerate(tqdm(train_loader)):
 
-        images = images[0].cuda()
+        images = images[0].to(device)
         label, mask_lab_ = label.to(device), mask_lab_.to(device).bool()
 
         # Pass features through base model and then additional learnable transform (linear layer)
@@ -562,6 +606,7 @@ def extract_labeled_protos(model, train_loader, args):
                                                     eval_funcs=args.eval_funcs,
                                                     save_name='SS-K-Means Train ACC Unlabelled', print_output=True)
     metrics["all_acc"], metrics["old_acc"], metrics["new_acc"] = all_acc, old_acc, new_acc
+    args._merge_mask_lab, args._merge_targets = mask, targets   # selex-prototail-v1: sanity check of known-cluster ids
     prototype_higher=[]
     prototypes = kmeanssem.cluster_centers_
     prototype_higher.append(prototypes.clone())
@@ -617,7 +662,7 @@ def test_kmeans(model, test_loader, epoch,
     # First extract all features
     for batch_idx, (images, label, _) in enumerate(tqdm(test_loader)):
 
-        images = images.cuda()
+        images = images.to(device)
         # Pass features through base model and then additional learnable transform (linear layer)
         feats = model(images)
         all_feats.append(torch.nn.functional.normalize(feats, dim=-1).cpu().numpy())
@@ -653,8 +698,112 @@ def test_kmeans(model, test_loader, epoch,
     return all_acc, old_acc, new_acc
 
 
-if __name__ == "__main__":
+# ---------------------------------------------------------------------------
+# selex-prototail-v1: last-epoch evaluation (the numbers to report)
+# ---------------------------------------------------------------------------
+class _PrintLogger:
+    """SelEx logs with print(); give the ProtoTail modules the same sink."""
+    def info(self, msg):
+        print(msg, flush=True)
 
+    def warning(self, msg):
+        print('WARNING: ' + str(msg), flush=True)
+
+
+def _seed_all(seed):
+    import random
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+@torch.no_grad()
+def _extract(model, loader, plugin=None):
+    model.eval()
+    cls_l, cat_l, tgt, mlab = [], [], [], []
+    for batch in loader:
+        images, label = batch[0], batch[1]
+        images = (images[0] if isinstance(images, (list, tuple)) else images).to(device)
+        if plugin is not None and plugin.use_parts:
+            cls, patches = plugin.features(model, images)
+            cat_l.append(plugin.concat_feature(cls, patches).cpu())
+        else:
+            cls = model(images)
+        cls_l.append(cls.float().cpu())
+        tgt.append(np.asarray(label).reshape(-1))
+        mlab.append(np.asarray(batch[3]).reshape(-1).astype(bool) if len(batch) > 3
+                    else np.zeros(len(label), dtype=bool))
+    return (torch.cat(cls_l), torch.cat(cat_l) if cat_l else None,
+            np.concatenate(tgt).astype(int), np.concatenate(mlab))
+
+
+def _ss_kmeans_du(feats, targets, mask_lab, args, seeds, name):
+    """SelEx's own final protocol (methods/clustering/k_means.py::test_kmeans_semi_sup):
+    SS-K-means on labelled+unlabelled train features, accuracy on the unlabelled part."""
+    from methods.clustering.k_means import test_kmeans_semi_sup
+    ds = torch.utils.data.TensorDataset(feats, torch.from_numpy(targets), torch.arange(len(targets)),
+                                        torch.from_numpy(mask_lab.astype(np.int64)).view(-1, 1))
+    loader = DataLoader(ds, batch_size=512, shuffle=False)
+    res = []
+    for sd in seeds:
+        _seed_all(sd)
+        a, o, n, _ = test_kmeans_semi_sup(loader, args, K=None, silence=True, unbalanced=args.unbalanced)
+        res.append((a, o, n))
+    r = np.array(res)
+    print(f'[FINAL] {name} SS-K-means D_U ({len(seeds)} seeds): All {r[:, 0].mean():.4f}±{r[:, 0].std():.4f} | '
+          f'Old {r[:, 1].mean():.4f}±{r[:, 1].std():.4f} | New {r[:, 2].mean():.4f}±{r[:, 2].std():.4f}', flush=True)
+    return r
+
+
+def _kmeans_test(feats, targets, args, seeds, name):
+    """SelEx's per-epoch inductive protocol (test_kmeans): kmeans_pytorch on the disjoint test set."""
+    X = torch.nn.functional.normalize(feats, dim=-1).to(device)
+    mask = targets < len(args.train_classes)
+    res = []
+    for sd in seeds:
+        _seed_all(sd)
+        preds, _ = kmeans(X=X, num_clusters=args.num_labeled_classes + args.num_unlabeled_classes,
+                          distance='euclidean', device=device, tqdm_flag=False, iter_limit=1000, seed=sd)
+        res.append(log_accs_from_preds(y_true=targets, y_pred=preds.cpu().numpy(), mask=mask,
+                                       eval_funcs=args.eval_funcs, save_name=f'FINAL test {name} seed{sd}',
+                                       print_output=False))
+    r = np.array(res)
+    print(f'[FINAL] {name} K-means test ({len(seeds)} seeds): All {r[:, 0].mean():.4f}±{r[:, 0].std():.4f} | '
+          f'Old {r[:, 1].mean():.4f}±{r[:, 1].std():.4f} | New {r[:, 2].mean():.4f}±{r[:, 2].std():.4f}', flush=True)
+    return r
+
+
+def final_eval(model, test_loader, args, plugin=None):
+    seeds = [int(x) for x in str(args.final_kmeans_seeds).split(',') if x.strip()]
+    # SelEx reports the v2 metric ("Train ACC Unlabelled_v2"); log_accs_from_preds returns eval_funcs[0].
+    args.eval_funcs = ['v2'] + [f for f in args.eval_funcs if f != 'v2']
+    print('=' * 70 + f'\n[FINAL] last epoch {args.epochs - 1}, seeds {seeds}', flush=True)
+    cls_tr, cat_tr, y_tr, m_tr = _extract(model, args._train_all_test_loader, plugin)
+    cls_te, cat_te, y_te, _ = _extract(model, test_loader, plugin)
+
+    def block(r):
+        return {'all': float(r[:, 0].mean()), 'old': float(r[:, 1].mean()), 'new': float(r[:, 2].mean()),
+                'all_std': float(r[:, 0].std()), 'old_std': float(r[:, 1].std()), 'new_std': float(r[:, 2].std()),
+                'per_seed_all': [float(x) for x in r[:, 0]]}
+    out = {'fix_version': FIX_VERSION, 'epoch': args.epochs - 1, 'seeds': seeds,
+           'note': 'last-epoch numbers; du.ss_km_cls = SelEx "Train ACC Unlabelled_v2" protocol',
+           'splits': {'du': {'ss_km_cls': block(_ss_kmeans_du(cls_tr, y_tr, m_tr, args, seeds, 'cls'))},
+                      'test': {'km_cls': block(_kmeans_test(cls_te, y_te, args, seeds, 'cls'))}}}
+    if cat_tr is not None:
+        out['splits']['du']['ss_km_concat'] = block(_ss_kmeans_du(cat_tr, y_tr, m_tr, args, seeds, 'concat'))
+        out['splits']['test']['km_concat'] = block(_kmeans_test(cat_te, y_te, args, seeds, 'concat'))
+    for sp in ('du', 'test'):
+        print(f'[FINAL — REPORT] {sp}: ' + ' | '.join(f"{k} {v['all']:.4f}/{v['old']:.4f}/{v['new']:.4f}"
+                                                    for k, v in out['splits'][sp].items()), flush=True)
+    with open(os.path.join(args.log_dir, 'final_metrics.json'), 'w', encoding='utf-8') as f:
+        json.dump(out, f, indent=2)
+    print(f"[FINAL] written {os.path.join(args.log_dir, 'final_metrics.json')}\n" + '=' * 70, flush=True)
+    return out
+
+
+def build_parser():
     parser = argparse.ArgumentParser(
             description='cluster',
             formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -667,6 +816,8 @@ if __name__ == "__main__":
     parser.add_argument('--dataset_name', type=str, default='cub', help='options: cifar10, cifar100, scars, aircraft, herbarium_19')
     parser.add_argument('--prop_train_labels', type=float, default=0.5)
     parser.add_argument('--use_ssb_splits', type=str2bool, default=True)
+    parser.add_argument('--imb_ratio', type=int, default=None,
+                        help='BaCon long-tail split from data_uq_idxs_bacon (cub: 1/10/20/50, scars: 10)')
 
     parser.add_argument('--grad_from_block', type=int, default=None, help='default: per dataset, see config.py')
     parser.add_argument('--lr', type=float, default=0.1)
@@ -676,6 +827,9 @@ if __name__ == "__main__":
     parser.add_argument('--weight_decay', type=float, default=1e-4)
     parser.add_argument('--epochs', default=None, type=int, help='default: per dataset, see config.py')
     parser.add_argument('--exp_root', type=str, default=exp_root)
+    parser.add_argument('--exp_name', type=str, default=None)
+    parser.add_argument('--exact_log_dir', type=str2bool, default=False,
+                        help='log dir = <exp_root>/metric_learn_gcd/log/<exp_name> (no timestamp, no | characters)')
     parser.add_argument('--transform', type=str, default='imagenet')
     parser.add_argument('--seed', default=1, type=int)
 
@@ -696,30 +850,108 @@ if __name__ == "__main__":
     parser.add_argument('--prototype_extraction_interval', default=1, type=int)
 
     parser.add_argument('--gpu_clustering', type=str2bool, default=True)
-    parser.add_argument('--unbalanced', type=str2bool, default=None, help='default: per dataset, see config.py')
+    parser.add_argument('--unbalanced', type=str2bool, default=None,
+                        help='default: per dataset (config.py); forced True for --imb_ratio unless given')
 
     parser.add_argument('--gpu_id', default=0, type=int)
-    parser.add_argument('--report', type=str2bool, default=True)
+    parser.add_argument('--report', type=str2bool, default=False,
+                        help='legacy SelEx subprocess report (extract_features + k_means). Balanced SSB only.')
+
+    # selex-prototail-v1: evaluation
+    parser.add_argument('--final_kmeans_seeds', type=str, default='0,1,2,3,4')
+    parser.add_argument('--max_kmeans_iter', type=int, default=10, help='final SS-K-means (k_means.py default)')
+    parser.add_argument('--k_means_init', type=int, default=10, help='final SS-K-means (k_means.py default)')
+    parser.add_argument('--save_oracle_best', type=str2bool, default=False,
+                        help='also save the test-selected checkpoint (diagnostics only)')
+
+    # ProtoTail part branch
+    parser.add_argument('--use_parts', type=str2bool, default=False)
+    parser.add_argument('--num_slots', type=int, default=3)
+    parser.add_argument('--part_lambda', type=float, default=0.5)
+    parser.add_argument('--tau_c', type=float, default=0.1)
+    parser.add_argument('--aux_weight', type=float, default=0.5)
+    parser.add_argument('--gate_init', type=float, default=-1.0)
+    parser.add_argument('--ablate_confidence', type=str2bool, default=False)
+    parser.add_argument('--aux_detach_global', type=str2bool, default=False)
+    parser.add_argument('--aux_detach_patches', type=str2bool, default=False)
+    parser.add_argument('--ablate_adaptive_capacity', type=str2bool, default=False)
+    parser.add_argument('--cap_weight', type=float, default=0.05)
+    parser.add_argument('--xce_weight', type=float, default=0.0,
+                        help='dose control WITHOUT parts: labelled CE on cos(CLS, level-0 prototypes)/tau_c')
+    parser.add_argument('--est_kmeans_n_init', type=int, default=10)
+    # schedule (None = same fraction of training as the 200-epoch recipe, see prototail/selex_bridge.py)
+    parser.add_argument('--proto_ema_start', type=int, default=None)
+    parser.add_argument('--novel_ema_end', type=int, default=None)
+    parser.add_argument('--est_freq', type=int, default=None)
+    # pseudo labelling
+    parser.add_argument('--enable_pseudo_labeling', type=str2bool, default=False)
+    parser.add_argument('--pseudo_mode', type=int, default=1, choices=[0, 1, 2, 3])
+    parser.add_argument('--confidence_threshold', type=float, default=0.9)
+    parser.add_argument('--pseudo_conf_bar', type=float, default=0.5)
+    parser.add_argument('--pseudo_bar_k', type=float, default=2.0)
+    parser.add_argument('--pseudo_min_hi', type=int, default=10)
+    parser.add_argument('--pseudo_top_ratio', type=float, default=0.8)
+    parser.add_argument('--max_samples_per_class', type=int, default=500)
+    parser.add_argument('--pseudo_update_freq', type=int, default=None)
+    parser.add_argument('--max_pseudo_iterations', type=int, default=20)
+    parser.add_argument('--pseudo_warmup_epoch', type=int, default=None)
+    parser.add_argument('--enable_novel_pseudo', type=str2bool, default=False)
+    parser.add_argument('--novel_warmup_epoch', type=int, default=None)
+    parser.add_argument('--novel_update_freq', type=int, default=None)
+    parser.add_argument('--max_novel_iterations', type=int, default=2)
+    parser.add_argument('--novel_max_samples', type=int, default=100)
+    parser.add_argument('--novel_jaccard_th', type=float, default=0.6)
+    parser.add_argument('--novel_agree_th', type=float, default=0.7)
+    parser.add_argument('--novel_min_size', type=int, default=10)
+    return parser
 
 
+def build_backbone(args):
+    if dino_v1:
+        pretrain_path = dino_pretrain_path
+    else:
+        pretrain_path = dino_pretrain_path2
+    model = vits.__dict__['vit_base']()
+    state_dict = torch.load(pretrain_path, map_location='cpu')   # official DINO / DINOv2-reg4 backbone
+    model.load_state_dict(state_dict)
+    print(f'[{FIX_VERSION}] backbone: {"DINO ViT-B/16" if dino_v1 else "DINOv2 ViT-B/14 reg4"} from {pretrain_path}')
+    return model
 
-    # ----------------------
-    # INIT
-    # ----------------------
-    args = parser.parse_args()
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
     for k, v in dataset_configs[args.dataset_name].items():   # per-dataset settings (config.py) unless given on the command line
         if getattr(args, k) is None:
+            if k == 'unbalanced' and args.imb_ratio is not None:
+                v = True   # long-tailed split: SelEx's balanced cluster-size constraint does not apply (as for Herbarium-19)
             setattr(args, k, v)
-    device = torch.device('cuda:0')
+    if (args.aux_detach_global or args.aux_detach_patches) and not args.use_parts:
+        parser.error('--aux_detach_* need --use_parts True')
+    if args.xce_weight > 0 and args.use_parts:
+        parser.error('--xce_weight is the no-parts dose control; do not combine with --use_parts')
+    if args.report and args.imb_ratio is not None:
+        parser.error('--report runs the legacy scripts that know only SSB splits; final_metrics.json covers imb runs')
     args = get_class_splits(args)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
     args.num_labeled_classes = len(args.train_classes)
     args.num_unlabeled_classes = len(args.unlabeled_classes)
+    args.num_classes = args.num_labeled_classes + args.num_unlabeled_classes
 
-    init_experiment(args, runner_name=['metric_learn_gcd'])
+    init_experiment(args, runner_name=['metric_learn_gcd'],
+                    exp_id=(args.exp_name if (args.exact_log_dir and args.exp_name) else None))
+    args.logger = _PrintLogger()   # the shared ProtoTail pseudo-label code logs through args.logger
     print(f'Using evaluation function {args.eval_funcs[0]} to print results')
+    try:
+        commit = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True,
+                                cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip() or 'n/a'
+    except Exception:
+        commit = 'n/a'
+    print(f'[{FIX_VERSION}] commit={commit} device={device} torch={torch.__version__} '
+          f'imb_ratio={args.imb_ratio} unbalanced={args.unbalanced} use_parts={args.use_parts} '
+          f'pseudo={args.enable_pseudo_labeling}', flush=True)
 
     # ----------------------
     # BASE MODEL
@@ -728,19 +960,7 @@ if __name__ == "__main__":
 
         args.interpolation = 3
         args.crop_pct = 0.875
-        if dino_v1:
-            pretrain_path = dino_pretrain_path
-            model = vits.__dict__['vit_base']()
-            torch.cuda.empty_cache()
-
-            state_dict = torch.load(pretrain_path, map_location='cpu')   # official DINO ViT-B/16 backbone, loaded as in SimGCD
-            model.load_state_dict(state_dict)
-        else:
-            pretrain_path = dino_pretrain_path2
-            model = vits.__dict__['vit_base']()
-            torch.cuda.empty_cache()
-            state_dict = torch.load(pretrain_path, map_location='cpu')
-            model.load_state_dict(state_dict)
+        model = build_backbone(args)
 
         if args.warmup_model_dir is not None:
             print(f'Loading weights from {args.warmup_model_dir}')
@@ -749,7 +969,7 @@ if __name__ == "__main__":
 
         # NOTE: Hardcoded image size as we do not finetune the entire ViT model
         args.image_size = 224
-        args.feat_dim = 768
+        args.feat_dim = int(getattr(model, 'embed_dim', 768))   # 768 for ViT-B (DINO / DINOv2)
         args.num_mlp_layers = 3
         args.mlp_out_dim = 65536
 
@@ -785,6 +1005,12 @@ if __name__ == "__main__":
                                                                                          train_transform,
                                                                                          test_transform,
                                                                                          args)
+    from copy import deepcopy
+    from data.data_utils import MergedDataset
+    labelled_test = deepcopy(datasets['train_labelled'])
+    labelled_test.transform = test_transform
+    train_all_test = MergedDataset(labelled_dataset=deepcopy(labelled_test),
+                                   unlabelled_dataset=deepcopy(unlabelled_train_examples_test))
 
     # --------------------
     # SAMPLER
@@ -795,6 +1021,8 @@ if __name__ == "__main__":
     sample_weights = [1 if i < label_len else label_len / (unlabelled_len+label_len) for i in range(len(train_dataset))]
     sample_weights = torch.DoubleTensor(sample_weights)
     sampler = torch.utils.data.WeightedRandomSampler(sample_weights, num_samples=len(train_dataset))
+    print(f'[DATA] {args.dataset_name} imb_ratio={args.imb_ratio} | labelled={label_len} unlabelled={unlabelled_len} '
+          f'test={len(test_dataset)} | known={args.num_labeled_classes} novel={args.num_unlabeled_classes}', flush=True)
 
     # --------------------
     # DATALOADERS
@@ -807,6 +1035,10 @@ if __name__ == "__main__":
                                         batch_size=args.batch_size, shuffle=False)
     test_loader_labelled = DataLoader(test_dataset, num_workers=args.num_workers,
                                       batch_size=args.batch_size, shuffle=False)
+    args._lab_test_loader = DataLoader(labelled_test, num_workers=args.num_workers, batch_size=args.batch_size,
+                                       shuffle=False)
+    args._train_all_test_loader = DataLoader(train_all_test, num_workers=args.num_workers,
+                                             batch_size=args.batch_size, shuffle=False)
 
     # ----------------------
     # PROJECTION HEAD
@@ -819,19 +1051,35 @@ if __name__ == "__main__":
 
     projection_head.to(device)
 
+    plugin = None
+    if args.use_parts or args.enable_pseudo_labeling or args.xce_weight > 0:
+        from prototail.selex_plugin import SelexProtoTail
+        plugin = SelexProtoTail(args, args.feat_dim, device, log=lambda m: print(m, flush=True))
+
+    eff = {k: v for k, v in vars(args).items()
+           if not k.startswith('_') and isinstance(v, (int, float, str, bool, list, type(None)))}
+    eff['train_classes'] = [int(c) for c in args.train_classes]
+    eff['unlabeled_classes'] = [int(c) for c in args.unlabeled_classes]
+    with open(os.path.join(args.log_dir, 'effective_config.json'), 'w', encoding='utf-8') as f:
+        json.dump(eff, f, indent=2, default=str)
 
     # ----------------------
     # TRAIN
     # ----------------------
     if not os.path.exists('Plots'):
         os.mkdir('Plots')
-    train(projection_head, model, train_loader, test_loader_labelled, test_loader_unlabelled, merge_train_loader, args)
-    torch.cuda.empty_cache()
+    train(projection_head, model, train_loader, test_loader_labelled, test_loader_unlabelled, merge_train_loader, args,
+          plugin=plugin)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    final_eval(model, test_loader_labelled, args, plugin=plugin)
     if args.report:
-        # Same interpreter, GPU (inherited CUDA_VISIBLE_DEVICES) and data split as training; features go to this run's log dir
+        # Legacy SelEx report (balanced SSB splits only): last checkpoint, plus best only if it was saved
         clustering_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'clustering')
         feature_dir = os.path.join(args.log_dir, 'features')
         for name, use_best in (('best', 1), ('last', 0)):
+            if use_best and not args.save_oracle_best:
+                continue
             print(f"Reports for the {name} checkpoint:", flush=True)
             subprocess.run([sys.executable, os.path.join(clustering_dir, 'extract_features.py'), '--dataset', args.dataset_name,
                             '--warmup_model_dir', args.model_path, '--use_best_model', str(use_best),
@@ -841,6 +1089,8 @@ if __name__ == "__main__":
                             '--prop_train_labels', str(args.prop_train_labels), '--use_ssb_splits', str(args.use_ssb_splits),
                             '--eval_funcs', *args.eval_funcs], check=True)
 
-    torch.cuda.empty_cache()
     print(args.model_path)
 
+
+if __name__ == "__main__":
+    main()

@@ -56,6 +56,15 @@ Our runs used `--num_workers 4` (8 for Herbarium-19 and CIFAR, 12 for ImageNet-1
 
 
 
+
+## selex-prototail-v1 (ProtoTail plug-in, long-tail splits, Kaggle)
+
+This fork adds the ProtoTail part branch (`prototail/`), BaCon long-tail splits (`--imb_ratio`, CUB and Cars),
+last-epoch reporting (`final_metrics.json`; the test-selected "best" checkpoint is now an ORACLE log line only),
+a fix for cluster-label lookup with non-contiguous image ids, and a Kaggle launcher (`kaggle_push.py`).
+Plain SelEx training is unchanged (verified loss-for-loss on contiguous ids). See `HUONG_DAN_AGENT_SELEX.md`;
+CPU checks: `python -m pytest -q tests/` and `python tests/smoke_train_cpu.py`.
+
 ## Dependencies
 
 ```

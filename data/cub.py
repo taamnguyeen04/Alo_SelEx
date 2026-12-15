@@ -9,6 +9,9 @@ from torch.utils.data import Dataset
 
 from data.data_utils import subsample_instances
 from config import cub_root
+import torch
+
+_SPLIT_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data_uq_idxs_bacon')
 
 
 class CustomCub2011(Dataset):
@@ -43,13 +46,18 @@ class CustomCub2011(Dataset):
                                          sep=' ', names=['img_id', 'target'])
         train_test_split = pd.read_csv(os.path.join(self.root, 'CUB_200_2011', 'train_test_split.txt'),
                                        sep=' ', names=['img_id', 'is_training_img'])
-        image_attribute_labels = pd.read_csv(os.path.join(self.root, 'CUB_200_2011', 'attributes','image_attribute_labels.txt'),
-                                       sep=' ' , names=['img_id', 'attribute','present'],usecols=[0, 1,2])
-
         data = images.merge(image_class_labels, on='img_id')
-        attr = images.merge(image_attribute_labels, on='img_id')
-        attr= attr.groupby('img_id').agg({'present':lambda x: list(x)})
-        attr['present'] = attr['present'].apply(lambda x: np.asarray(x))
+        # selex-prototail-v1: attributes are never used for training; many CUB copies (e.g. on
+        # Kaggle) ship without attributes/, which used to make the integrity check fail.
+        attr_path = os.path.join(self.root, 'CUB_200_2011', 'attributes', 'image_attribute_labels.txt')
+        if os.path.isfile(attr_path):
+            image_attribute_labels = pd.read_csv(attr_path, sep=' ', names=['img_id', 'attribute', 'present'],
+                                                 usecols=[0, 1, 2])
+            attr = images.merge(image_attribute_labels, on='img_id')
+            attr = attr.groupby('img_id').agg({'present': lambda x: list(x)})
+            attr['present'] = attr['present'].apply(lambda x: np.asarray(x))
+        else:
+            attr = None
         #attr = attr.merge(train_test_split, on='img_id')
         #data= data.merge(train_test_split, on='img_id')
         self.data = data.merge(train_test_split, on='img_id')
@@ -156,10 +164,51 @@ def get_train_val_indices(train_dataset, val_split=0.2):
     return train_idxs, val_idxs
 
 
+def _load_split(name, imb_ratio):
+    split_dir = os.path.join(_SPLIT_ROOT, f'cub200_k100_imb{int(imb_ratio)}')
+    if not os.path.isdir(split_dir):
+        raise FileNotFoundError(f'Precomputed CUB imbalance split not found: {split_dir}')
+    return np.asarray(torch.load(os.path.join(split_dir, name), map_location='cpu', weights_only=False),
+                      dtype=np.int64).reshape(-1)
+
+
+def get_cub_imb_class_splits(imb_ratio):
+    """Known/novel classes of the precomputed BaCon long-tail split (positional indices into the
+    img_id-sorted train set, 0-based targets). Eval identity must follow the split, not SSB."""
+    l_k, unl_k, unl_unk = (_load_split(n, imb_ratio) for n in ('l_k_uq_idxs.pt', 'unl_k_uq_idxs.pt',
+                                                                'unl_unk_uq_idxs.pt'))
+    txt_dir = os.path.join(cub_root, 'CUB_200_2011')
+    labels, is_train = {}, {}
+    with open(os.path.join(txt_dir, 'image_class_labels.txt')) as f:
+        for line in f:
+            k, v = line.split()
+            labels[int(k)] = int(v) - 1
+    with open(os.path.join(txt_dir, 'train_test_split.txt')) as f:
+        for line in f:
+            k, v = line.split()
+            is_train[int(k)] = int(v)
+    targets = np.array([labels[i] for i in sorted(labels) if is_train.get(i) == 1])
+    known = sorted(set(targets[l_k].tolist()) | set(targets[unl_k].tolist()))
+    novel = sorted(set(targets[unl_unk].tolist()))
+    assert len(known) == 100 and len(novel) == 100, f'imb{imb_ratio}: got {len(known)}/{len(novel)} classes'
+    assert not (set(known) & set(novel)), 'imb split known/novel overlap!'
+    return known, novel
+
+
 def get_cub_datasets(train_transform, test_transform, train_classes=range(160), prop_train_labels=0.8,
-                    split_train_val=False, seed=0):
+                    split_train_val=False, seed=0, imb_ratio=None):
 
     np.random.seed(seed)
+
+    if imb_ratio is not None:
+        l_k, unl_k, unl_unk = (_load_split(n, imb_ratio) for n in ('l_k_uq_idxs.pt', 'unl_k_uq_idxs.pt',
+                                                                    'unl_unk_uq_idxs.pt'))
+        whole_training_set = CustomCub2011(root=cub_root, transform=train_transform, train=True, download=False)
+        train_dataset_labelled = subsample_dataset(deepcopy(whole_training_set), l_k)
+        train_dataset_unlabelled = subsample_dataset(deepcopy(whole_training_set), np.concatenate([unl_k, unl_unk]))
+        test_dataset = CustomCub2011(root=cub_root, transform=test_transform, train=False, download=False)
+        return {'train_labelled': train_dataset_labelled, 'train_unlabelled': train_dataset_unlabelled,
+                'val': None, 'test': test_dataset}
 
     # Init entire training set
     whole_training_set = CustomCub2011(root=cub_root, transform=train_transform, train=True, download=True)

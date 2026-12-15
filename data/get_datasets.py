@@ -65,10 +65,18 @@ def get_datasets(dataset_name, train_transform, test_transform, args):
 
     # Get datasets
     get_dataset_f = get_dataset_funcs[dataset_name]
-    datasets = get_dataset_f(train_transform=train_transform, test_transform=test_transform,
-                            train_classes=args.train_classes,
-                            prop_train_labels=args.prop_train_labels,
-                            split_train_val=False)
+    kwargs = dict(train_transform=train_transform, test_transform=test_transform,
+                  train_classes=args.train_classes, prop_train_labels=args.prop_train_labels,
+                  split_train_val=False)
+    imb_ratio = getattr(args, 'imb_ratio', None)
+    if imb_ratio is not None:
+        import inspect
+        if 'imb_ratio' not in inspect.signature(get_dataset_f).parameters:
+            # selex-prototail-v1: never train a balanced split under an "-imbN" run name.
+            raise ValueError(f"--imb_ratio {imb_ratio} is not supported for '{dataset_name}' "
+                             "(only cub and scars load data_uq_idxs_bacon splits)")
+        kwargs['imb_ratio'] = imb_ratio
+    datasets = get_dataset_f(**kwargs)
 
     # Set target transforms:
     target_transform_dict = {}
@@ -142,7 +150,11 @@ def get_class_splits(args):
 
         args.image_size = 224
 
-        if use_ssb_splits:
+        if getattr(args, 'imb_ratio', None) is not None:      # long-tail split carries its own known/novel
+            from data.stanford_cars import get_scars_imb_class_splits
+            args.train_classes, args.unlabeled_classes = get_scars_imb_class_splits(args.imb_ratio)
+
+        elif use_ssb_splits:
 
             split_path = os.path.join(osr_split_dir, 'scars_osr_splits.pkl')
             with open(split_path, 'rb') as handle:
@@ -180,7 +192,11 @@ def get_class_splits(args):
 
         args.image_size = 224
 
-        if use_ssb_splits:
+        if getattr(args, 'imb_ratio', None) is not None:      # long-tail split carries its own known/novel
+            from data.cub import get_cub_imb_class_splits
+            args.train_classes, args.unlabeled_classes = get_cub_imb_class_splits(args.imb_ratio)
+
+        elif use_ssb_splits:
 
             split_path = os.path.join(osr_split_dir, 'cub_osr_splits.pkl')
             with open(split_path, 'rb') as handle:

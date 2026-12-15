@@ -1,0 +1,7 @@
+
+# selex-prototail-v1
+build_kaggle_kernel/
+outputs/
+kaggle_out/
+__pycache__/
+Plots/
