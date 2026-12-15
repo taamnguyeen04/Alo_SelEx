@@ -74,7 +74,7 @@ def get_datasets(dataset_name, train_transform, test_transform, args):
         if 'imb_ratio' not in inspect.signature(get_dataset_f).parameters:
             # selex-prototail-v1: never train a balanced split under an "-imbN" run name.
             raise ValueError(f"--imb_ratio {imb_ratio} is not supported for '{dataset_name}' "
-                             "(only cub and scars load data_uq_idxs_bacon splits)")
+                             "(only cub, scars, and imagenet_100 support long-tail splits)")
         kwargs['imb_ratio'] = imb_ratio
     datasets = get_dataset_f(**kwargs)
 

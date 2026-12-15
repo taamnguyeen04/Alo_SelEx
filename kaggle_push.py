@@ -34,7 +34,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
-from kaggle_run_selex import CONFIG_MAPPING, IMB_SPLIT_DIR, BACKBONES, map_dataset_name  # noqa: E402
+from kaggle_run_selex import CONFIG_MAPPING, IMB_SPLIT_DIR, FIXED_LT_DATASETS, BACKBONES, map_dataset_name  # noqa: E402
 
 CODE_FILES = ["kaggle_run_selex.py", "config.py"]
 CODE_DIRS = ["data", "models", "project_utils", "prototail", "methods/contrastive_training", "methods/clustering"]
@@ -86,7 +86,14 @@ def build_bundle_b64(dataset, imb_ratio):
                         continue
                     p = Path(root) / f
                     add(p, p.relative_to(REPO).as_posix())
-        if imb_ratio is not None:
+        if dataset == "imagenet_100":
+            splits_dir = REPO / "splits" / "imagenet100"
+            if splits_dir.is_dir():
+                for fname in ("imageNet_100_LT_train_cmc.txt", "ImageNet_100_test_cmc.txt"):
+                    p = splits_dir / fname
+                    if p.is_file():
+                        add(p, p.relative_to(REPO).as_posix())
+        elif imb_ratio is not None:
             split = REPO / "data_uq_idxs_bacon" / IMB_SPLIT_DIR[dataset].format(imb=imb_ratio)
             for p in sorted(split.iterdir()):
                 add(p, p.relative_to(REPO).as_posix())
@@ -119,12 +126,12 @@ def main():
     a = ap.parse_args()
 
     ds = map_dataset_name(a.dataset_name)
-    if a.imb_ratio is not None and ds not in IMB_SPLIT_DIR:
-        ap.error(f"--imb-ratio not wired for {ds} in this repo (only {sorted(IMB_SPLIT_DIR)})")
+    if a.imb_ratio is not None and ds not in IMB_SPLIT_DIR and ds not in FIXED_LT_DATASETS:
+        ap.error(f"--imb-ratio not wired for {ds} in this repo (only {sorted(set(IMB_SPLIT_DIR) | FIXED_LT_DATASETS)})")
     variant = a.config + ("_dg" if a.aux_detach_global else "") + ("_dp" if a.aux_detach_patches else "") \
         + ("_v1" if a.backbone == "dino_v1" else "")
-    run_name = f"selex_{ds}_{variant}" + (f"_imb{a.imb_ratio}" if a.imb_ratio is not None else "_ssb") \
-        + f"_s{a.seed}" + (f"_{a.exp_name_suffix}" if a.exp_name_suffix else "")
+    split_tag = f"_imb{a.imb_ratio}" if a.imb_ratio is not None else ("_lt" if ds in FIXED_LT_DATASETS else "_ssb")
+    run_name = f"selex_{ds}_{variant}{split_tag}_s{a.seed}" + (f"_{a.exp_name_suffix}" if a.exp_name_suffix else "")
     slug = run_name.lower().replace("_", "-")
     user = a.kaggle_user or _get_active_kaggle_username()
 
@@ -174,6 +181,11 @@ sys.exit(subprocess.run(cmd).returncode)
         s = s.strip()
         if s and s not in sources:
             sources.append(s)
+    if ds == "imagenet_100":
+        for slug_in in reversed(["minhtmnguyntrn/imagenet100-cmc"]):
+            if slug_in in sources:
+                sources.remove(slug_in)
+            sources.insert(0, slug_in)
     meta = {"id": f"{user}/{slug}", "title": run_name[:50], "code_file": "run_script.py",
             "language": "python", "kernel_type": "script", "is_private": "true" if a.private else "false",
             "enable_gpu": "true", "enable_tpu": "false", "enable_internet": "true",
@@ -181,8 +193,9 @@ sys.exit(subprocess.run(cmd).returncode)
     (staging / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     print("=" * 65)
-    print(f"Kernel   : {user}/{slug}\nRun      : {run_name}\nDataset  : {ds} "
-          f"({'imb' + str(a.imb_ratio) if a.imb_ratio is not None else 'balanced SSB'})\n"
+    split_desc = ('imb' + str(a.imb_ratio) if a.imb_ratio is not None
+                  else ('fixed LT' if ds in FIXED_LT_DATASETS else 'balanced SSB'))
+    print(f"Kernel   : {user}/{slug}\nRun      : {run_name}\nDataset  : {ds} ({split_desc})\n"
           f"Config   : {a.config} {CONFIG_MAPPING[a.config]}\nSources  : {sources}\nStaging  : {staging}")
     print("=" * 65)
     if a.dry_run:

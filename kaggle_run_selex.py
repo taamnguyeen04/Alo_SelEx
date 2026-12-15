@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -32,10 +33,14 @@ _DATASET_ALIASES = {
     "air": "aircraft", "aircraft": "aircraft", "fgvc_aircraft": "aircraft",
     "cifar100": "cifar100", "cifar-100": "cifar100",
     "cifar10": "cifar10", "cifar-10": "cifar10",
+    "imagenet100": "imagenet_100", "imagenet_100": "imagenet_100",
+    "imagenet-100": "imagenet_100", "imagenet": "imagenet_100",
 }
 IMB_SPLIT_DIR = {"cub": "cub200_k100_imb{imb}", "scars": "cars196_k98_imb{imb}"}
+FIXED_LT_DATASETS = {"imagenet_100"}
 ENV_VAR = {"cub": "SELEX_CUB_ROOT", "scars": "SELEX_SCARS_ROOT", "aircraft": "SELEX_AIRCRAFT_ROOT",
-           "cifar100": "SELEX_CIFAR100_ROOT", "cifar10": "SELEX_CIFAR10_ROOT"}
+           "cifar100": "SELEX_CIFAR100_ROOT", "cifar10": "SELEX_CIFAR10_ROOT",
+           "imagenet_100": "SELEX_IMAGENET_ROOT"}
 BACKBONES = {  # name -> (SELEX_DINO_V1, env var for the weight path, file name, official URL)
     "dinov2_reg4": ("0", "SELEX_DINOV2_PATH", "dinov2_vitb14_reg4_pretrain.pth",
                     "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitb14/dinov2_vitb14_reg4_pretrain.pth"),
@@ -183,10 +188,86 @@ def locate_cifar(folder):
     return _f
 
 
+_SYNSET_RE = re.compile(r"^n\d{8}$")
+
+
+def _link_dir_or_copy(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink() or dst.exists():
+        return False
+    try:
+        os.symlink(src, dst, target_is_directory=True)
+        return True
+    except OSError:
+        shutil.copytree(src, dst)
+        return True
+
+
+def _link_file_or_copy(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink() or dst.exists():
+        return
+    try:
+        os.symlink(src, dst, target_is_directory=False)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def locate_imagenet100(dirs, files):
+    """Unify ImageNet-100-CMC parts (train_part01..05, val_part01..05) or a pre-unified
+    ImageNet-100 root into WORK/data/imagenet100/{train,val}/<synset> via symlinks."""
+    unified_dir = (WORK / "data" / "imagenet100") if WORK.is_dir() else (SHIM / "imagenet100")
+    unified_train = unified_dir / "train"
+    unified_val = unified_dir / "val"
+    unified_resolved = unified_dir.resolve() if unified_dir.exists() else unified_dir
+
+    for d in _shallowest(dirs):
+        try:
+            d_res = d.resolve()
+            if d_res == unified_resolved or unified_resolved in d_res.parents:
+                continue
+        except OSError:
+            continue
+        low = d.name.lower()
+        target_sub = None
+        if low == "train":
+            target_sub = unified_train
+        elif low == "val":
+            target_sub = unified_val
+        elif "train" in low and not (d / "train").is_dir():
+            target_sub = unified_train
+        elif "val" in low and not (d / "val").is_dir():
+            target_sub = unified_val
+        if target_sub is None:
+            continue
+        try:
+            children = list(d.iterdir())
+        except OSError:
+            continue
+        for syn_dir in children:
+            if syn_dir.is_dir() and _SYNSET_RE.match(syn_dir.name):
+                _link_dir_or_copy(syn_dir, target_sub / syn_dir.name)
+
+    for f in files:
+        if f.name in ("imageNet_100_LT_train_cmc.txt", "ImageNet_100_test_cmc.txt",
+                      "imageNet_100_LT_train.txt", "ImageNet_100_test.txt"):
+            _link_file_or_copy(f, unified_dir / f.name)
+
+    n_tr = sum(1 for p in unified_train.iterdir() if p.is_dir() and _SYNSET_RE.match(p.name)) if unified_train.is_dir() else 0
+    n_va = sum(1 for p in unified_val.iterdir() if p.is_dir() and _SYNSET_RE.match(p.name)) if unified_val.is_dir() else 0
+    if n_tr > 0 and n_va > 0:
+        print(f"[data-locate] unified ImageNet-100 at {unified_dir} (train={n_tr} classes, val={n_va} classes)",
+              flush=True)
+        return unified_dir
+    return None
+
+
 FINDERS = {"cub": locate_cub, "scars": locate_scars, "aircraft": locate_aircraft,
-           "cifar100": locate_cifar("cifar-100-python"), "cifar10": locate_cifar("cifar-10-batches-py")}
+           "cifar100": locate_cifar("cifar-100-python"), "cifar10": locate_cifar("cifar-10-batches-py"),
+           "imagenet_100": locate_imagenet100}
 _HINTS = {"cub": ("cub", "bird"), "scars": ("car",), "aircraft": ("aircraft", "fgvc"),
-          "cifar100": ("cifar",), "cifar10": ("cifar",)}
+          "cifar100": ("cifar",), "cifar10": ("cifar",),
+          "imagenet_100": ("imagenet", "cmc")}
 
 
 def maybe_extract_archives(dataset, files):
@@ -269,12 +350,17 @@ def validate(cmd, bundle_root, a):
     bad = [c for c in cmd if c.startswith("--") and c not in known]
     if bad:
         raise SystemExit(f"[runner] unknown contrastive_training.py flags: {bad}")
-    if a.imb_ratio is not None:
+    if a.imb_ratio is not None and a.dataset_name not in FIXED_LT_DATASETS:
         tpl = IMB_SPLIT_DIR.get(a.dataset_name)
         if tpl is None:
-            raise SystemExit(f"[runner] --imb-ratio not wired for {a.dataset_name} (only cub, scars)")
+            raise SystemExit(f"[runner] --imb-ratio not wired for {a.dataset_name} (only cub, scars, imagenet_100)")
         if not (bundle_root / "data_uq_idxs_bacon" / tpl.format(imb=a.imb_ratio)).is_dir():
             raise SystemExit(f"[runner] missing data_uq_idxs_bacon/{tpl.format(imb=a.imb_ratio)} in the bundle")
+    if a.dataset_name == "imagenet_100":
+        splits_dir = bundle_root / "splits" / "imagenet100"
+        if not (splits_dir / "imageNet_100_LT_train_cmc.txt").is_file() \
+                and not (Path("/kaggle/input/imagenet100-cmc") / "imageNet_100_LT_train_cmc.txt").is_file():
+            raise SystemExit("[runner] missing splits/imagenet100/imageNet_100_LT_train_cmc.txt in bundle or /kaggle/input")
     if (a.aux_detach_global or a.aux_detach_patches) and "--use_parts" not in cmd:
         raise SystemExit("[runner] --aux-detach-* needs a parts config (Prototype*/Full*)")
 
@@ -300,8 +386,8 @@ def main():
     a.dataset_name = map_dataset_name(a.dataset_name)
     bundle_root = Path(__file__).resolve().parent
     if not a.run_name:
-        a.run_name = f"selex_{a.dataset_name}_{a.config}" + (f"_imb{a.imb_ratio}" if a.imb_ratio else "_ssb") \
-            + f"_s{a.seed}"
+        tag = f"_imb{a.imb_ratio}" if a.imb_ratio is not None else ("_lt" if a.dataset_name in FIXED_LT_DATASETS else "_ssb")
+        a.run_name = f"selex_{a.dataset_name}_{a.config}{tag}_s{a.seed}"
     if not a.exp_root:
         a.exp_root = str((WORK if WORK.is_dir() else bundle_root) / "outputs")
 

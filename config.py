@@ -42,5 +42,5 @@ dataset_configs = {
     'herbarium_19': dict(unsupervised_smoothing=0.75, temperature=0.5,  grad_from_block=9,  epochs=50, unbalanced=True),
     'cifar10':      dict(unsupervised_smoothing=0.5,  temperature=0.15, grad_from_block=10, epochs=20, unbalanced=False),
     'cifar100':     dict(unsupervised_smoothing=0.5,  temperature=0.15, grad_from_block=10, epochs=20, unbalanced=False),
-    'imagenet_100': dict(unsupervised_smoothing=0.5,  temperature=0.15, grad_from_block=10, epochs=20, unbalanced=False),
+    'imagenet_100': dict(unsupervised_smoothing=0.5,  temperature=0.15, grad_from_block=10, epochs=20, unbalanced=True),
 }
