@@ -114,6 +114,7 @@ def main():
     ap.add_argument("--dataset-slug", dest="dataset_slug", default="nguyntrnminhtm/gcd-data")
     ap.add_argument("--extra-datasets", dest="extra_datasets", default=None,
                     help="comma list, e.g. a dataset holding dinov2_vitb14_reg4_pretrain.pth")
+    ap.add_argument("--private", action="store_true", help="push kernel as private (default: public)")
     ap.add_argument("--dry-run", "--dry_run", dest="dry_run", action="store_true")
     a = ap.parse_args()
 
@@ -174,7 +175,7 @@ sys.exit(subprocess.run(cmd).returncode)
         if s and s not in sources:
             sources.append(s)
     meta = {"id": f"{user}/{slug}", "title": run_name[:50], "code_file": "run_script.py",
-            "language": "python", "kernel_type": "script", "is_private": "true",
+            "language": "python", "kernel_type": "script", "is_private": "true" if a.private else "false",
             "enable_gpu": "true", "enable_tpu": "false", "enable_internet": "true",
             "dataset_sources": sources, "competition_sources": [], "kernel_sources": []}
     (staging / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
