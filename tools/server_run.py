@@ -57,6 +57,7 @@ SHORT_DATASET = {
     "aircraft": "aircraft",
     "cifar100": "cifar100",
     "cifar10": "cifar10",
+    "herbarium_19": "herb19",
 }
 
 SERVER_DATA_CANDIDATES: dict[str, tuple[Path, ...]] = {
@@ -70,6 +71,14 @@ SERVER_DATA_CANDIDATES: dict[str, tuple[Path, ...]] = {
         SERVER_BASE / "fgvc-aircraft-2013b",
         SERVER_BASE / "data" / "aircraft" / "fgvc-aircraft-2013b",
         SERVER_BASE / "data" / "aircraft",
+    ),
+    "herbarium_19": (
+        SERVER_BASE / "herbarium19",
+        SERVER_BASE / "data" / "herbarium19",
+        SERVER_BASE / "herbarium_19",
+        SERVER_BASE / "data" / "herbarium_19",
+        SERVER_BASE / "Herbarium 19",
+        SERVER_BASE / "data" / "Herbarium 19",
     ),
 }
 
@@ -137,7 +146,7 @@ def main() -> None:
     parser.add_argument("--config", choices=list(CONFIG_MAPPING), default=None,
                         help="Optional explicit SelEx config override")
     parser.add_argument("--dataset", required=True,
-                        help="in100 | cub | cars | aircraft | cifar100 | cifar10")
+                        help="in100 | cub | cars | aircraft | herbarium19 | cifar100 | cifar10")
     parser.add_argument("--imb-ratio", type=int, default=None,
                         help="Long-tail IR for cub/cars/aircraft (e.g. 10 or 20); omit for in100")
     parser.add_argument("--backbone", choices=list(BACKBONES), default="dinov2_reg4")

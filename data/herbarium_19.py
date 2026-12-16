@@ -7,6 +7,42 @@ from copy import deepcopy
 from data.data_utils import subsample_instances
 from config import herbarium_dataroot
 
+HERB_NUM_CLASSES = 683
+
+
+def _resolve_herb_subdir(root, kind='train'):
+    """Locate 683-class Herbarium-19 folder (handles Kaggle double-nested small-train/small-train)."""
+    if kind == 'train':
+        cands = [
+            os.path.join(root, 'small-train', 'small-train'),
+            os.path.join(root, 'small-train'),
+            os.path.join(root, 'train', 'train'),
+            os.path.join(root, 'train'),
+            root,
+        ]
+    else:
+        cands = [
+            os.path.join(root, 'small-validation', 'small-validation'),
+            os.path.join(root, 'small-validation'),
+            os.path.join(root, 'val', 'val'),
+            os.path.join(root, 'val'),
+            os.path.join(root, 'validation'),
+        ]
+    for c in cands:
+        if os.path.isdir(c):
+            try:
+                subdirs = [d for d in os.listdir(c) if os.path.isdir(os.path.join(c, d))]
+            except OSError:
+                continue
+            if len(subdirs) == HERB_NUM_CLASSES:
+                return c
+    if kind == 'train':
+        raise FileNotFoundError(
+            f"Could not find {HERB_NUM_CLASSES} class folders for Herbarium-19 train under {root}. "
+            f"Checked: {cands}"
+        )
+    return None
+
 class HerbariumDataset19(torchvision.datasets.ImageFolder):
 
     def __init__(self, *args, **kwargs):
@@ -82,8 +118,9 @@ def get_herbarium_datasets(train_transform, test_transform, train_classes=range(
     np.random.seed(seed)
 
     # Init entire training set
-    train_dataset = HerbariumDataset19(transform=train_transform,
-                                            root=os.path.join(herbarium_dataroot, 'small-train'))
+    train_dir = _resolve_herb_subdir(herbarium_dataroot, kind='train')
+    val_dir = _resolve_herb_subdir(herbarium_dataroot, kind='val')
+    train_dataset = HerbariumDataset19(transform=train_transform, root=train_dir)
 
     # Get labelled training set which has subsampled classes, then subsample some indices from that
     # TODO: Subsampling unlabelled set in uniform random fashion from training data, will contain many instances of dominant class
@@ -109,8 +146,11 @@ def get_herbarium_datasets(train_transform, test_transform, train_classes=range(
     train_dataset_unlabelled = subsample_dataset(deepcopy(train_dataset), np.array(list(unlabelled_indices)))
 
     # Get test dataset
-    test_dataset = HerbariumDataset19(transform=test_transform,
-                                            root=os.path.join(herbarium_dataroot, 'small-validation'))
+    if val_dir is not None:
+        test_dataset = HerbariumDataset19(transform=test_transform, root=val_dir)
+    else:
+        test_dataset = deepcopy(train_dataset_unlabelled)
+        test_dataset.transform = test_transform
 
     # Transform dict
     unlabelled_classes = list(set(train_dataset.targets) - set(train_classes))

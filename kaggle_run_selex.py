@@ -35,6 +35,9 @@ _DATASET_ALIASES = {
     "cifar10": "cifar10", "cifar-10": "cifar10",
     "imagenet100": "imagenet_100", "imagenet_100": "imagenet_100",
     "imagenet-100": "imagenet_100", "imagenet": "imagenet_100",
+    "herb": "herbarium_19", "herb19": "herbarium_19",
+    "herbarium": "herbarium_19", "herbarium19": "herbarium_19",
+    "herbarium-19": "herbarium_19", "herbarium_19": "herbarium_19",
 }
 IMB_SPLIT_DIR = {
     "cub": ("cub200_ssb_k100_imb{imb}", "cub200_k100_imb{imb}"),
@@ -54,10 +57,10 @@ def resolve_imb_split_dir(bundle_root, dataset_name, imb_ratio):
         if cand.is_dir():
             return cand
     return bundle_root / "data_uq_idxs_bacon" / tpls[0].format(imb=imb_ratio)
-FIXED_LT_DATASETS = {"imagenet_100"}
+FIXED_LT_DATASETS = {"imagenet_100", "herbarium_19"}
 ENV_VAR = {"cub": "SELEX_CUB_ROOT", "scars": "SELEX_SCARS_ROOT", "aircraft": "SELEX_AIRCRAFT_ROOT",
            "cifar100": "SELEX_CIFAR100_ROOT", "cifar10": "SELEX_CIFAR10_ROOT",
-           "imagenet_100": "SELEX_IMAGENET_ROOT"}
+           "imagenet_100": "SELEX_IMAGENET_ROOT", "herbarium_19": "SELEX_HERBARIUM_ROOT"}
 BACKBONES = {  # name -> (SELEX_DINO_V1, env var for the weight path, file name, official URL)
     "dinov2_reg4": ("0", "SELEX_DINOV2_PATH", "dinov2_vitb14_reg4_pretrain.pth",
                     "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitb14/dinov2_vitb14_reg4_pretrain.pth"),
@@ -279,12 +282,26 @@ def locate_imagenet100(dirs, files):
     return None
 
 
+def locate_herbarium19(dirs, files):
+    for d in _shallowest(dirs):
+        for sub in (d / "small-train" / "small-train", d / "small-train", d / "train" / "train", d / "train", d):
+            if not sub.is_dir():
+                continue
+            try:
+                n_cls = sum(1 for c in sub.iterdir() if c.is_dir())
+            except OSError:
+                continue
+            if n_cls == 683:
+                return d
+    return None
+
+
 FINDERS = {"cub": locate_cub, "scars": locate_scars, "aircraft": locate_aircraft,
            "cifar100": locate_cifar("cifar-100-python"), "cifar10": locate_cifar("cifar-10-batches-py"),
-           "imagenet_100": locate_imagenet100}
+           "imagenet_100": locate_imagenet100, "herbarium_19": locate_herbarium19}
 _HINTS = {"cub": ("cub", "bird"), "scars": ("car",), "aircraft": ("aircraft", "fgvc"),
           "cifar100": ("cifar",), "cifar10": ("cifar",),
-          "imagenet_100": ("imagenet", "cmc")}
+          "imagenet_100": ("imagenet", "cmc"), "herbarium_19": ("herb",)}
 
 
 def maybe_extract_archives(dataset, files):
