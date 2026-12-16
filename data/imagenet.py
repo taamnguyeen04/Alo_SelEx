@@ -80,20 +80,40 @@ def _resolve_split_txt(filename, root):
 
 
 def _select_split_txts(root):
-    use_cmc = (
-        not root
-        or os.path.exists(os.path.join(root, 'train', 'n02869837', 'n02869837_000000.jpg'))
-        or not os.path.exists(os.path.join(root, 'train', 'n02869837', 'n02869837_7193.JPEG'))
-    )
-    if use_cmc:
-        tr = _resolve_split_txt('imageNet_100_LT_train_cmc.txt', root)
-        te = _resolve_split_txt('ImageNet_100_test_cmc.txt', root)
-        if tr and te:
-            return tr, te
-    tr = _resolve_split_txt('imageNet_100_LT_train.txt', root)
-    te = _resolve_split_txt('ImageNet_100_test.txt', root)
-    if tr and te:
-        return tr, te
+    from data.LT_dataset import resolve_in_synset_dir
+
+    std_tr = _resolve_split_txt('imageNet_100_LT_train.txt', root)
+    std_te = _resolve_split_txt('ImageNet_100_test.txt', root)
+    cmc_tr = _resolve_split_txt('imageNet_100_LT_train_cmc.txt', root)
+    cmc_te = _resolve_split_txt('ImageNet_100_test_cmc.txt', root)
+
+    use_cmc = False
+    if cmc_tr is not None:
+        with open(cmc_tr, encoding='utf-8') as f:
+            first_cmc = f.readline().strip().split()[0]
+        if root and os.path.isfile(os.path.join(root, first_cmc)):
+            use_cmc = True
+        elif std_tr is not None:
+            with open(std_tr, encoding='utf-8') as f:
+                first_std = f.readline().strip().split()[0]
+            std_exists = bool(root and os.path.isfile(os.path.join(root, first_std)))
+            if not std_exists and root:
+                p_parts = first_std.replace('\\', '/').strip('/').split('/')
+                if len(p_parts) >= 3:
+                    std_exists = resolve_in_synset_dir(os.path.join(root, p_parts[0], p_parts[1]), p_parts[2]) is not None
+            if not std_exists:
+                use_cmc = True
+        else:
+            use_cmc = True
+
+    if use_cmc and cmc_tr is not None:
+        te = cmc_te or std_te
+        if te is not None:
+            return cmc_tr, te
+    if std_tr and std_te:
+        return std_tr, std_te
+    if cmc_tr and cmc_te:
+        return cmc_tr, cmc_te
     raise FileNotFoundError(
         f'ImageNet-100 LT split txt files not found in {_REPO_SPLITS_DIR} or {root}'
     )
