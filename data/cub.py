@@ -164,17 +164,26 @@ def get_train_val_indices(train_dataset, val_split=0.2):
     return train_idxs, val_idxs
 
 
+def _resolve_cub_split_dir(imb_ratio):
+    imb_ratio = int(imb_ratio)
+    ssb_dir = os.path.join(_SPLIT_ROOT, f'cub200_ssb_k100_imb{imb_ratio}')
+    if os.path.isdir(ssb_dir):
+        return ssb_dir
+    legacy_dir = os.path.join(_SPLIT_ROOT, f'cub200_k100_imb{imb_ratio}')
+    if os.path.isdir(legacy_dir):
+        return legacy_dir
+    raise FileNotFoundError(f'Precomputed CUB imbalance split not found: {ssb_dir} (or {legacy_dir})')
+
+
 def _load_split(name, imb_ratio):
-    split_dir = os.path.join(_SPLIT_ROOT, f'cub200_k100_imb{int(imb_ratio)}')
-    if not os.path.isdir(split_dir):
-        raise FileNotFoundError(f'Precomputed CUB imbalance split not found: {split_dir}')
+    split_dir = _resolve_cub_split_dir(imb_ratio)
     return np.asarray(torch.load(os.path.join(split_dir, name), map_location='cpu', weights_only=False),
                       dtype=np.int64).reshape(-1)
 
 
 def get_cub_imb_class_splits(imb_ratio):
-    """Known/novel classes of the precomputed BaCon long-tail split (positional indices into the
-    img_id-sorted train set, 0-based targets). Eval identity must follow the split, not SSB."""
+    """Known/novel classes of the precomputed CUB LT split (prefers unified SSB-LT)."""
+    print(f'[SPLIT] CUB LT split_dir={_resolve_cub_split_dir(imb_ratio)}', flush=True)
     l_k, unl_k, unl_unk = (_load_split(n, imb_ratio) for n in ('l_k_uq_idxs.pt', 'unl_k_uq_idxs.pt',
                                                                 'unl_unk_uq_idxs.pt'))
     txt_dir = os.path.join(cub_root, 'CUB_200_2011')

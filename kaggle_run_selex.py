@@ -36,7 +36,24 @@ _DATASET_ALIASES = {
     "imagenet100": "imagenet_100", "imagenet_100": "imagenet_100",
     "imagenet-100": "imagenet_100", "imagenet": "imagenet_100",
 }
-IMB_SPLIT_DIR = {"cub": "cub200_k100_imb{imb}", "scars": "cars196_k98_imb{imb}"}
+IMB_SPLIT_DIR = {
+    "cub": ("cub200_ssb_k100_imb{imb}", "cub200_k100_imb{imb}"),
+    "scars": ("cars196_ssb_k98_imb{imb}", "cars196_k98_imb{imb}"),
+    "aircraft": ("aircraft_ssb_k50_imb{imb}", "aircraft_k80_imb{imb}"),
+}
+
+
+def resolve_imb_split_dir(bundle_root, dataset_name, imb_ratio):
+    tpls = IMB_SPLIT_DIR.get(dataset_name)
+    if tpls is None:
+        return None
+    if isinstance(tpls, str):
+        tpls = (tpls,)
+    for tpl in tpls:
+        cand = bundle_root / "data_uq_idxs_bacon" / tpl.format(imb=imb_ratio)
+        if cand.is_dir():
+            return cand
+    return bundle_root / "data_uq_idxs_bacon" / tpls[0].format(imb=imb_ratio)
 FIXED_LT_DATASETS = {"imagenet_100"}
 ENV_VAR = {"cub": "SELEX_CUB_ROOT", "scars": "SELEX_SCARS_ROOT", "aircraft": "SELEX_AIRCRAFT_ROOT",
            "cifar100": "SELEX_CIFAR100_ROOT", "cifar10": "SELEX_CIFAR10_ROOT",
@@ -327,6 +344,9 @@ def build_command(a):
            "--dataset_name", a.dataset_name,
            "--seed", str(a.seed),
            "--num_workers", str(a.num_workers),
+           "--test_eval_interval", str(a.test_eval_interval),
+           "--save_freq", str(a.save_freq),
+           "--fp16", "True" if a.fp16 else "False",
            "--exp_root", a.exp_root,
            "--exp_name", a.run_name,
            "--exact_log_dir", "True",
@@ -351,11 +371,11 @@ def validate(cmd, bundle_root, a):
     if bad:
         raise SystemExit(f"[runner] unknown contrastive_training.py flags: {bad}")
     if a.imb_ratio is not None and a.dataset_name not in FIXED_LT_DATASETS:
-        tpl = IMB_SPLIT_DIR.get(a.dataset_name)
-        if tpl is None:
-            raise SystemExit(f"[runner] --imb-ratio not wired for {a.dataset_name} (only cub, scars, imagenet_100)")
-        if not (bundle_root / "data_uq_idxs_bacon" / tpl.format(imb=a.imb_ratio)).is_dir():
-            raise SystemExit(f"[runner] missing data_uq_idxs_bacon/{tpl.format(imb=a.imb_ratio)} in the bundle")
+        split_dir = resolve_imb_split_dir(bundle_root, a.dataset_name, a.imb_ratio)
+        if split_dir is None:
+            raise SystemExit(f"[runner] --imb-ratio not wired for {a.dataset_name} (only cub, scars, aircraft, imagenet_100)")
+        if not split_dir.is_dir():
+            raise SystemExit(f"[runner] missing {split_dir} in the bundle")
     if a.dataset_name == "imagenet_100":
         splits_dir = bundle_root / "splits" / "imagenet100"
         if not (splits_dir / "imageNet_100_LT_train_cmc.txt").is_file() \
@@ -373,7 +393,13 @@ def main():
     p.add_argument("--backbone", choices=list(BACKBONES), default="dinov2_reg4")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--epochs", type=int, default=None, help="default: SelEx per-dataset value (config.py)")
-    p.add_argument("--num-workers", dest="num_workers", type=int, default=4)
+    p.add_argument("--num-workers", dest="num_workers", type=int, default=2)
+    p.add_argument("--test-eval-interval", dest="test_eval_interval", type=int, default=10,
+                   help="Run intermediate test_kmeans every N epochs (+ last epoch). Zero training impact.")
+    p.add_argument("--save-freq", dest="save_freq", type=int, default=10,
+                   help="Save model + proj_head checkpoints every N epochs (+ last epoch).")
+    p.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True,
+                   help="Safe AMP FP16 (backbone+proj in fp16, all losses in fp32). Use --no-fp16 for pure fp32.")
     p.add_argument("--final-kmeans-seeds", dest="final_kmeans_seeds", default="0,1,2,3,4")
     p.add_argument("--aux-detach-global", dest="aux_detach_global", action="store_true")
     p.add_argument("--aux-detach-patches", dest="aux_detach_patches", action="store_true")

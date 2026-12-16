@@ -195,17 +195,22 @@ def _load_cars_imb_arrays(split_dir, dataset_size):
     return groups
 
 
-def get_scars_imb_class_splits(imb_ratio, k=98, n_classes=196):
-    """Known/novel classes straight from the precomputed BaCon cars split.
-
-    Eval identity MUST match supervision: SSB classes do NOT apply when an
-    imb split is used. Derivation uses the same canonical ordering as the
-    imb data branch below, so the two can never disagree.
-    """
+def _resolve_cars_split_dir(imb_ratio, k=98):
     imb_ratio = int(imb_ratio)
-    split_dir = os.path.join(_SPLIT_ROOT, f'cars196_k{k}_imb{imb_ratio}')
-    if not os.path.isdir(split_dir):
-        raise FileNotFoundError(f'Precomputed cars imbalance split not found: {split_dir}')
+    ssb_dir = os.path.join(_SPLIT_ROOT, f'cars196_ssb_k{k}_imb{imb_ratio}')
+    if os.path.isdir(ssb_dir):
+        return ssb_dir
+    legacy_dir = os.path.join(_SPLIT_ROOT, f'cars196_k{k}_imb{imb_ratio}')
+    if os.path.isdir(legacy_dir):
+        return legacy_dir
+    raise FileNotFoundError(f'Precomputed cars imbalance split not found: {ssb_dir} (or {legacy_dir})')
+
+
+def get_scars_imb_class_splits(imb_ratio, k=98, n_classes=196):
+    """Known/novel classes straight from the precomputed Cars LT split (prefers unified SSB-LT)."""
+    imb_ratio = int(imb_ratio)
+    split_dir = _resolve_cars_split_dir(imb_ratio, k=k)
+    print(f'[SPLIT] Cars LT split_dir={split_dir}', flush=True)
     whole = CarsDataset(data_dir=car_root, transform=None, train=True)
     if len(whole) != 8144:
         raise ValueError(f'cars train N={len(whole)} != 8144: wrong data source?')
@@ -232,9 +237,7 @@ def get_scars_datasets(train_transform, test_transform, train_classes=range(160)
 
     if imb_ratio is not None:
         imb_ratio = int(imb_ratio)
-        split_dir = os.path.join(_SPLIT_ROOT, f'cars196_k98_imb{imb_ratio}')
-        if not os.path.isdir(split_dir):
-            raise FileNotFoundError(f'Precomputed cars imbalance split not found: {split_dir}')
+        split_dir = _resolve_cars_split_dir(imb_ratio, k=98)
 
         whole_training_set = CarsDataset(data_dir=car_root, transform=train_transform, train=True)
         if len(whole_training_set) != 8144:

@@ -74,7 +74,7 @@ def get_datasets(dataset_name, train_transform, test_transform, args):
         if 'imb_ratio' not in inspect.signature(get_dataset_f).parameters:
             # selex-prototail-v1: never train a balanced split under an "-imbN" run name.
             raise ValueError(f"--imb_ratio {imb_ratio} is not supported for '{dataset_name}' "
-                             "(only cub, scars, and imagenet_100 support long-tail splits)")
+                             "(only cub, scars, aircraft, and imagenet_100 support long-tail splits)")
         kwargs['imb_ratio'] = imb_ratio
     datasets = get_dataset_f(**kwargs)
 
@@ -173,7 +173,11 @@ def get_class_splits(args):
     elif args.dataset_name == 'aircraft':
 
         args.image_size = 224
-        if use_ssb_splits:
+        if getattr(args, 'imb_ratio', None) is not None:
+            from data.fgvc_aircraft import get_aircraft_imb_class_splits
+            args.train_classes, args.unlabeled_classes = get_aircraft_imb_class_splits(args.imb_ratio)
+
+        elif use_ssb_splits:
 
             split_path = os.path.join(osr_split_dir, 'aircraft_osr_splits.pkl')
             with open(split_path, 'rb') as handle:

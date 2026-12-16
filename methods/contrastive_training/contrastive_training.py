@@ -42,6 +42,20 @@ from prototail.selex_bridge import uq_positions
 device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
 FIX_VERSION = 'selex-prototail-v1'
 
+
+def _autocast(enabled):
+    use = bool(enabled) and device.type == 'cuda'
+    if hasattr(torch, 'amp') and hasattr(torch.amp, 'autocast'):
+        return torch.amp.autocast('cuda', dtype=torch.float16, enabled=use)
+    return torch.cuda.amp.autocast(enabled=use)
+
+
+def _make_grad_scaler(enabled):
+    use = bool(enabled) and device.type == 'cuda'
+    if hasattr(torch, 'amp') and hasattr(torch.amp, 'GradScaler'):
+        return torch.amp.GradScaler('cuda', enabled=use)
+    return torch.cuda.amp.GradScaler(enabled=use)
+
 # TODO: Debug
 import warnings
 import math
@@ -240,8 +254,14 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
     old_acc_test, best_test_acc_lab = 0, 0
     unsupervised_smoothing = args.unsupervised_smoothing
     train_report_interval = args.train_report_interval
-    prototype_extraction_interval=args.prototype_extraction_interval
-    Distance=args.distance
+    test_eval_interval = max(1, int(getattr(args, 'test_eval_interval', 1) or 1))
+    save_freq = max(1, int(getattr(args, 'save_freq', 1) or 1))
+    prototype_extraction_interval = args.prototype_extraction_interval
+    Distance = args.distance
+    use_fp16 = bool(getattr(args, 'fp16', False)) and device.type == 'cuda'
+    scaler = _make_grad_scaler(enabled=use_fp16)
+    print(f'[SPEED] precision={"fp16-AMP (forward fp16, loss fp32)" if use_fp16 else "fp32"} | '
+          f'test_eval_interval={test_eval_interval} | save_freq={save_freq}', flush=True)
     best_stats = [float('nan')] * 3
     use_parts = plugin is not None and plugin.use_parts
     if plugin is not None:
@@ -295,21 +315,26 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
             class_labels, mask_lab = class_labels.to(device), mask_lab.to(device).bool()
             images = torch.cat(images, dim=0).to(device)
 
-            # Extract features with base model
+            # Extract features + projection head (safe AMP: backbone+proj in fp16, all losses in fp32)
+            with _autocast(use_fp16):
+                if use_parts:
+                    features, patch_tokens = plugin.features(model, images)   # same CLS as model(images)
+                    cls_feats = features
+                else:
+                    features = model(images)
+                    cls_feats = features
+                proj_features = projection_head(features)
+
+            # Upcast to fp32 before 65536-dim cdist, confusion_factor, SupConLoss, and ProtoTail losses
+            cls_feats = cls_feats.float()
             if use_parts:
-                features, patch_tokens = plugin.features(model, images)   # same CLS as model(images)
-                cls_feats = features
-            else:
-                features = model(images)
-                cls_feats = features
+                patch_tokens = patch_tokens.float()
             pos_in_merge = uq_positions(uq_index, uq_idxs)   # was np.argsort(uq_index)[uq_idxs]: wrong for non-dense ids
 
-            # Pass features through projection head
-            features_1, features_2 = features.detach().chunk(2)
+            features_1, features_2 = cls_feats.detach().chunk(2)
             all_features = torch.cat([features_1, features_2], dim=0)
-            features = projection_head(features)
-            # L2-normalize features
-            features = torch.nn.functional.normalize(features, dim=-1)
+            # L2-normalize projected features in fp32
+            features = torch.nn.functional.normalize(proj_features.float(), dim=-1)
             with torch.no_grad():
 
                 confusion_factor=0
@@ -371,9 +396,6 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
             confusion_factor = (confusion_factor - confusion_factor.min()) / (
                         confusion_factor.max() - confusion_factor.min() + 0.0000001)
             confusion_factor = confusion_factor / confusion_factor.sum(dim=1).clamp_min(1e-12)   # an all-zero row (NaN radii after an empty cluster) gave 0/0
-            torch.cuda.empty_cache()
-
-            torch.cuda.empty_cache()
             contrastive_logits, contrastive_labels, similarity= info_nce_logits(features=con_feats, confusion_factor=confusion_factor, args=args)
             contrastive_loss = LabelSmoothingLoss()(contrastive_logits, contrastive_labels, similarity, unsupervised_smoothing)
 
@@ -411,13 +433,21 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
                 for k_, v_ in x_logs.items():
                     pt_meters.setdefault(k_, AverageMeter()).update(v_, class_labels.size(0))
             loss_record.update(loss.item(), class_labels.size(0))
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             if plugin is not None:
                 plugin.zero_grad()
-            loss.backward()
-            optimizer.step()
+            if use_fp16:
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                if plugin is not None:
+                    plugin.step(scaler=scaler)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+                if plugin is not None:
+                    plugin.step()
             if plugin is not None:
-                plugin.step()
                 plugin.ema(epoch, class_labels, mask_lab)
 
         print('Epoch: {} Avg Loss: {:.3f} | Constrastive: {:.3f} '.format(epoch, loss_record.avg, loss_cons_record.avg)
@@ -426,15 +456,17 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
         Total_loss.append(loss_record.avg)
         Contrastive_loss.append(loss_cons_record.avg)
 
-
+        ran_test = False
         with torch.no_grad():
-            if (epoch+1) % train_report_interval == 0:
+            if (epoch + 1) % train_report_interval == 0:
                 print('Testing on unlabelled examples in the training data...')
-                all_acc, old_acc, new_acc = test_kmeans(model, unlabelled_train_loader, epoch=epoch, save_name='Train ACC Unlabelled',args=args)
+                all_acc, old_acc, new_acc = test_kmeans(model, unlabelled_train_loader, epoch=epoch, save_name='Train ACC Unlabelled', args=args)
             else:
                 all_acc, old_acc, new_acc = metrics["all_acc"], metrics["old_acc"], metrics["new_acc"]
-            print('Testing on disjoint test set...')
-            all_acc_test, old_acc_test, new_acc_test = test_kmeans(model, test_loader, epoch=epoch, save_name='Test ACC', args=args)
+            if (epoch + 1) % test_eval_interval == 0 or (epoch + 1) % train_report_interval == 0 or epoch == args.epochs - 1:
+                print('Testing on disjoint test set...')
+                all_acc_test, old_acc_test, new_acc_test = test_kmeans(model, test_loader, epoch=epoch, save_name='Test ACC', args=args)
+                ran_test = True
 
             accuracy_old.append(old_acc)
             accuracy_new.append(new_acc)
@@ -448,22 +480,24 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
         args.writer.add_scalar('Train Acc Labelled Data', train_acc_record.avg, epoch)
         args.writer.add_scalar('LR', get_mean_lr(optimizer), epoch)
 
-        if (epoch+1) % train_report_interval == 0:
+        if (epoch + 1) % train_report_interval == 0:
             print('Train Accuracies: All {:.4f} | Old {:.4f} | New {:.4f}'.format(all_acc, old_acc, new_acc))
+            print('Test Accuracies: All {:.4f} | Old {:.4f} | New {:.4f}'.format(all_acc_test, old_acc_test, new_acc_test))
+        elif ran_test:
             print('Test Accuracies: All {:.4f} | Old {:.4f} | New {:.4f}'.format(all_acc_test, old_acc_test, new_acc_test))
 
 
         # Step schedule
         exp_lr_scheduler.step()
 
-        torch.save(model.state_dict(), args.model_path)
-        print("model saved to {}.".format(args.model_path))
-
-        torch.save(projection_head.state_dict(), args.model_path[:-3] + '_proj_head.pt')
+        if (epoch + 1) % save_freq == 0 or epoch == args.epochs - 1:
+            torch.save(model.state_dict(), args.model_path)
+            print("model saved to {}.".format(args.model_path))
+            torch.save(projection_head.state_dict(), args.model_path[:-3] + '_proj_head.pt')
 
         # selex-prototail-v1: SelEx picked "best" by Old accuracy on the disjoint TEST set. That is model
         # selection on test labels -> kept only as a labelled ORACLE line; reported numbers = last epoch.
-        if old_acc_test > best_test_acc_lab:
+        if ran_test and old_acc_test > best_test_acc_lab:
             best_stats = [all_acc, old_acc, new_acc]
             best_test_acc_lab = old_acc_test
             best_epoch = epoch
@@ -562,13 +596,16 @@ def extract_labeled_protos(model, train_loader, args):
     mask_cls=np.array([])
     metrics=dict()
 
+    use_fp16 = bool(getattr(args, 'fp16', False))
     for batch_idx, (images, label, uq_idx, mask_lab_) in enumerate(tqdm(train_loader)):
 
-        images = images[0].to(device)
-        label, mask_lab_ = label.to(device), mask_lab_.to(device).bool()
+        images = images[0].to(device, non_blocking=True)
+        label, mask_lab_ = label.to(device, non_blocking=True), mask_lab_.to(device, non_blocking=True).bool()
 
         # Pass features through base model and then additional learnable transform (linear layer)
-        feats = model(images)
+        with _autocast(use_fp16):
+            feats = model(images)
+        feats = feats.float()
         all_feats.append(torch.nn.functional.normalize(feats, dim=-1).cpu().numpy())
         targets = np.append(targets, label.cpu().numpy())
         ids=np.append(ids,uq_idx.cpu().numpy())
@@ -607,32 +644,35 @@ def extract_labeled_protos(model, train_loader, args):
                                                     save_name='SS-K-Means Train ACC Unlabelled', print_output=True)
     metrics["all_acc"], metrics["old_acc"], metrics["new_acc"] = all_acc, old_acc, new_acc
     args._merge_mask_lab, args._merge_targets = mask, targets   # selex-prototail-v1: sanity check of known-cluster ids
-    prototype_higher=[]
-    prototypes = kmeanssem.cluster_centers_
+    prototype_higher = []
+    prototypes = kmeanssem.cluster_centers_.to(device).float().clone()
+    n_labeled = args.num_labeled_classes
+    n_novel = args.num_unlabeled_classes
+    # Guard against empty level-0 clusters (long-tail splits): replace NaN centers with the side's
+    # mean prototype BEFORE saving level 0, otherwise cdist().max() becomes NaN and wipes out all radii.
+    bad0 = ~torch.isfinite(prototypes).all(dim=1)
+    if bad0.any():
+        for lo, hi in ((0, n_labeled), (n_labeled, n_labeled + n_novel)):
+            ok = ~bad0[lo:hi]
+            if (~ok).any():
+                prototypes[lo:hi][~ok] = prototypes[lo:hi][ok].mean(0) if ok.any() else 0.
     prototype_higher.append(prototypes.clone())
-    n_labeled=args.num_labeled_classes
-    n_novel= args.num_unlabeled_classes
-    label_proto = prototypes.cpu().numpy()[:args.num_labeled_classes,:]
-    preds_higher=[]
+    label_proto = prototypes.cpu().numpy()[:args.num_labeled_classes, :]
+    preds_higher = []
 
     preds_higher.append(all_preds.clone())
     print('Hierarchy clustering')
-    mask_known=(all_preds<args.num_labeled_classes).cpu().numpy()
+    mask_known = (all_preds < args.num_labeled_classes).cpu().numpy()
     l_feats = all_feats[mask_known]  # Get labelled set
     u_feats = all_feats[~mask_known]
-    l_feats, u_feats= (torch.from_numpy(x).to(device) for  x in (l_feats, u_feats))
+    l_feats, u_feats = (torch.from_numpy(x).to(device) for x in (l_feats, u_feats))
 
     # Coarse levels (joint, non-nested): level i groups ALL level-0 prototypes, known and novel together, by k-means into
     # n_labeled + n_novel groups (100/50/24/12/6/2 on CUB); every image takes the group of its level-0 cluster. Prototypes = mean
     # of the member features (mean of the grouped level-0 prototypes for an empty group). No size re-balancing above level 0.
     feats_t = torch.from_numpy(all_feats).to(device).float()
-    prev_labels, prev_protos = all_preds.to(device).long(), prototypes.to(device).float().clone()
+    prev_labels, prev_protos = all_preds.to(device).long(), prototypes.clone()
     prev_nl, prev_nn = n_labeled, n_novel
-    bad = ~torch.isfinite(prev_protos).all(dim=1)   # empty level-0 cluster: k-means centre is NaN and no image carries its label;
-    for lo, hi in ((0, prev_nl), (prev_nl, prev_nl + prev_nn)):   # give it its side's mean prototype so it can still be grouped
-        ok = ~bad[lo:hi]
-        if (~ok).any():
-            prev_protos[lo:hi][~ok] = prev_protos[lo:hi][ok].mean(0) if ok.any() else 0.
     while n_labeled>1:
         n_labeled=max(int(n_labeled/2),1)
         n_novel=max(int(n_novel/2),1)
@@ -660,11 +700,14 @@ def test_kmeans(model, test_loader, epoch,
     mask = np.array([])
 
     # First extract all features
+    use_fp16 = bool(getattr(args, 'fp16', False))
     for batch_idx, (images, label, _) in enumerate(tqdm(test_loader)):
 
-        images = images.to(device)
+        images = images.to(device, non_blocking=True)
         # Pass features through base model and then additional learnable transform (linear layer)
-        feats = model(images)
+        with _autocast(use_fp16):
+            feats = model(images)
+        feats = feats.float()
         all_feats.append(torch.nn.functional.normalize(feats, dim=-1).cpu().numpy())
         targets = np.append(targets, label.cpu().numpy())
         mask = np.append(mask, np.array([True if x.item() in range(len(args.train_classes))
@@ -720,17 +763,18 @@ def _seed_all(seed):
 
 
 @torch.no_grad()
-def _extract(model, loader, plugin=None):
+def _extract(model, loader, plugin=None, use_fp16=False):
     model.eval()
     cls_l, cat_l, tgt, mlab = [], [], [], []
     for batch in loader:
         images, label = batch[0], batch[1]
-        images = (images[0] if isinstance(images, (list, tuple)) else images).to(device)
-        if plugin is not None and plugin.use_parts:
-            cls, patches = plugin.features(model, images)
-            cat_l.append(plugin.concat_feature(cls, patches).cpu())
-        else:
-            cls = model(images)
+        images = (images[0] if isinstance(images, (list, tuple)) else images).to(device, non_blocking=True)
+        with _autocast(use_fp16):
+            if plugin is not None and plugin.use_parts:
+                cls, patches = plugin.features(model, images)
+                cat_l.append(plugin.concat_feature(cls.float(), patches.float()).cpu())
+            else:
+                cls = model(images)
         cls_l.append(cls.float().cpu())
         tgt.append(np.asarray(label).reshape(-1))
         mlab.append(np.asarray(batch[3]).reshape(-1).astype(bool) if len(batch) > 3
@@ -780,8 +824,26 @@ def final_eval(model, test_loader, args, plugin=None):
     # SelEx reports the v2 metric ("Train ACC Unlabelled_v2"); log_accs_from_preds returns eval_funcs[0].
     args.eval_funcs = ['v2'] + [f for f in args.eval_funcs if f != 'v2']
     print('=' * 70 + f'\n[FINAL] last epoch {args.epochs - 1}, seeds {seeds}', flush=True)
-    cls_tr, cat_tr, y_tr, m_tr = _extract(model, args._train_all_test_loader, plugin)
-    cls_te, cat_te, y_te, _ = _extract(model, test_loader, plugin)
+    use_fp16 = bool(getattr(args, 'fp16', False))
+    cls_tr, cat_tr, y_tr, m_tr = _extract(model, args._train_all_test_loader, plugin, use_fp16=use_fp16)
+    cls_te, cat_te, y_te, _ = _extract(model, test_loader, plugin, use_fp16=use_fp16)
+
+    # Save L2-normalized CLS features (.npz, float16) for fast offline Pillar-1 (EB-Ward) evaluation
+    try:
+        tr_norm = F.normalize(cls_tr, dim=-1).numpy().astype(np.float16)
+        te_norm = F.normalize(cls_te, dim=-1).numpy().astype(np.float16)
+        num_lab = len(args.train_classes)
+        np.savez_compressed(
+            os.path.join(args.log_dir, 'final_preds_du.npz'),
+            cls=tr_norm[~m_tr], targets=y_tr[~m_tr], mask=(y_tr[~m_tr] < num_lab),
+            cls_all=tr_norm, targets_all=y_tr, mask_lab=m_tr,
+        )
+        np.savez_compressed(
+            os.path.join(args.log_dir, 'final_preds_test.npz'),
+            cls=te_norm, targets=y_te, mask=(y_te < num_lab),
+        )
+    except Exception as _exc:
+        print(f'[FINAL] WARN: failed saving feature .npz: {_exc}', flush=True)
 
     def block(r):
         return {'all': float(r[:, 0].mean()), 'old': float(r[:, 1].mean()), 'new': float(r[:, 2].mean()),
@@ -847,6 +909,12 @@ def build_parser():
                         help='options: euclidean, cosine')
 
     parser.add_argument('--train_report_interval', default=200, type=int)
+    parser.add_argument('--test_eval_interval', default=1, type=int,
+                        help='Run per-epoch test_kmeans(test_loader) every N epochs (+ last epoch). Zero training impact.')
+    parser.add_argument('--save_freq', default=1, type=int,
+                        help='Save model + proj_head checkpoints every N epochs (+ last epoch).')
+    parser.add_argument('--fp16', type=str2bool, default=False,
+                        help='Safe AMP FP16 (backbone+proj in fp16, all losses in fp32).')
     parser.add_argument('--prototype_extraction_interval', default=1, type=int)
 
     parser.add_argument('--gpu_clustering', type=str2bool, default=True)
@@ -1027,18 +1095,22 @@ def main(argv=None):
     # --------------------
     # DATALOADERS
     # --------------------
-    merge_train_loader = DataLoader(train_dataset, num_workers=args.num_workers, batch_size=args.batch_size, shuffle=False)
+    if device.type == 'cuda':
+        torch.backends.cudnn.benchmark = True
+    pin = device.type == 'cuda'
+    merge_train_loader = DataLoader(train_dataset, num_workers=args.num_workers, batch_size=args.batch_size,
+                                    shuffle=False, pin_memory=pin)
 
     train_loader = DataLoader(train_dataset, num_workers=args.num_workers, batch_size=args.batch_size, shuffle=False,
-                              sampler=sampler, drop_last=True)
+                              sampler=sampler, drop_last=True, pin_memory=pin)
     test_loader_unlabelled = DataLoader(unlabelled_train_examples_test, num_workers=args.num_workers,
-                                        batch_size=args.batch_size, shuffle=False)
+                                        batch_size=args.batch_size, shuffle=False, pin_memory=pin)
     test_loader_labelled = DataLoader(test_dataset, num_workers=args.num_workers,
-                                      batch_size=args.batch_size, shuffle=False)
+                                      batch_size=args.batch_size, shuffle=False, pin_memory=pin)
     args._lab_test_loader = DataLoader(labelled_test, num_workers=args.num_workers, batch_size=args.batch_size,
-                                       shuffle=False)
+                                       shuffle=False, pin_memory=pin)
     args._train_all_test_loader = DataLoader(train_all_test, num_workers=args.num_workers,
-                                             batch_size=args.batch_size, shuffle=False)
+                                             batch_size=args.batch_size, shuffle=False, pin_memory=pin)
 
     # ----------------------
     # PROJECTION HEAD

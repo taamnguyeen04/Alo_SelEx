@@ -8,6 +8,9 @@ from torch.utils.data import Dataset
 
 from data.data_utils import subsample_instances
 from config import aircraft_root
+import torch
+
+_SPLIT_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data_uq_idxs_bacon')
 
 def make_dataset(dir, image_ids, targets):
     assert(len(image_ids) == len(targets))
@@ -171,7 +174,7 @@ def subsample_dataset(dataset, idxs):
     mask = np.zeros(len(dataset)).astype('bool')
     mask[idxs] = True
 
-    dataset.samples = [(p, t) for i, (p, t) in enumerate(dataset.samples) if i in idxs]
+    dataset.samples = [dataset.samples[i] for i in range(len(dataset.samples)) if mask[i]]
     dataset.uq_idxs = dataset.uq_idxs[mask]
 
     return dataset
@@ -213,10 +216,69 @@ def get_train_val_indices(train_dataset, val_split=0.2):
     return train_idxs, val_idxs
 
 
+def _resolve_aircraft_split_dir(imb_ratio):
+    imb_ratio = int(imb_ratio)
+    ssb_dir = os.path.join(_SPLIT_ROOT, f'aircraft_ssb_k50_imb{imb_ratio}')
+    if os.path.isdir(ssb_dir):
+        return ssb_dir
+    legacy_dir = os.path.join(_SPLIT_ROOT, f'aircraft_k80_imb{imb_ratio}')
+    if os.path.isdir(legacy_dir):
+        return legacy_dir
+    raise FileNotFoundError(f'Precomputed Aircraft imbalance split not found: {ssb_dir} (or {legacy_dir})')
+
+
+def _load_aircraft_imb_arrays(split_dir, dataset_size):
+    def _load(name):
+        path = os.path.join(split_dir, name)
+        arr = np.asarray(torch.load(path, map_location='cpu', weights_only=False), dtype=np.int64).reshape(-1)
+        if len(arr) != len(np.unique(arr)):
+            raise ValueError(f'Duplicate indices in {path}')
+        if len(arr) and (arr.min() < 0 or arr.max() >= dataset_size):
+            raise ValueError(f'Out-of-range indices in {path} (expected [0, {dataset_size - 1}])')
+        return arr
+    groups = {n: _load(f) for n, f in
+              [('l_k', 'l_k_uq_idxs.pt'), ('unl_k', 'unl_k_uq_idxs.pt'), ('unl_unk', 'unl_unk_uq_idxs.pt')]}
+    pooled = np.concatenate([groups['l_k'], groups['unl_k'], groups['unl_unk']])
+    if len(pooled) != len(np.unique(pooled)):
+        raise ValueError(f'aircraft uq split groups overlap ({split_dir})')
+    return groups
+
+
+def get_aircraft_imb_class_splits(imb_ratio, n_classes=100):
+    split_dir = _resolve_aircraft_split_dir(imb_ratio)
+    print(f'[SPLIT] Aircraft LT split_dir={split_dir}', flush=True)
+    whole = FGVCAircraft(root=aircraft_root, transform=None, split='trainval', download=False)
+    groups = _load_aircraft_imb_arrays(split_dir, len(whole))
+    targets = np.asarray([int(t) for _, t in whole.samples], dtype=np.int64)
+    known = sorted(set(targets[groups['l_k']].tolist()) | set(targets[groups['unl_k']].tolist()))
+    novel = sorted(set(targets[groups['unl_unk']].tolist()))
+    if (set(known) & set(novel)) or len(set(known) | set(novel)) != n_classes:
+        raise ValueError(f'aircraft imb{imb_ratio}: bad known/novel ({len(known)}/{len(novel)} classes)')
+    return known, novel
+
+
 def get_aircraft_datasets(train_transform, test_transform, train_classes=range(50), prop_train_labels=0.8,
-                    split_train_val=False, seed=0):
+                    split_train_val=False, seed=0, imb_ratio=None):
 
     np.random.seed(seed)
+
+    if imb_ratio is not None:
+        split_dir = _resolve_aircraft_split_dir(imb_ratio)
+        whole_training_set = FGVCAircraft(root=aircraft_root, transform=train_transform, split='trainval', download=False)
+        groups = _load_aircraft_imb_arrays(split_dir, len(whole_training_set))
+        l_k, unl_k, unl_unk = groups['l_k'], groups['unl_k'], groups['unl_unk']
+        train_dataset_labelled = subsample_dataset(deepcopy(whole_training_set), l_k)
+        train_dataset_unlabelled = subsample_dataset(
+            deepcopy(whole_training_set),
+            np.concatenate([unl_k, unl_unk]).astype(np.int64),
+        )
+        test_dataset = FGVCAircraft(root=aircraft_root, transform=test_transform, split='test', download=False)
+        return {
+            'train_labelled': train_dataset_labelled,
+            'train_unlabelled': train_dataset_unlabelled,
+            'val': None,
+            'test': test_dataset,
+        }
 
     # Init entire training set
     whole_training_set = FGVCAircraft(root=aircraft_root, transform=train_transform, split='trainval', download=True)

@@ -34,7 +34,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
-from kaggle_run_selex import CONFIG_MAPPING, IMB_SPLIT_DIR, FIXED_LT_DATASETS, BACKBONES, map_dataset_name  # noqa: E402
+from kaggle_run_selex import CONFIG_MAPPING, IMB_SPLIT_DIR, FIXED_LT_DATASETS, BACKBONES, map_dataset_name, resolve_imb_split_dir  # noqa: E402
 
 CODE_FILES = ["kaggle_run_selex.py", "config.py"]
 CODE_DIRS = ["data", "models", "project_utils", "prototail", "methods/contrastive_training", "methods/clustering"]
@@ -94,9 +94,10 @@ def build_bundle_b64(dataset, imb_ratio):
                     if p.is_file():
                         add(p, p.relative_to(REPO).as_posix())
         elif imb_ratio is not None:
-            split = REPO / "data_uq_idxs_bacon" / IMB_SPLIT_DIR[dataset].format(imb=imb_ratio)
+            split = resolve_imb_split_dir(REPO, dataset, imb_ratio)
             for p in sorted(split.iterdir()):
-                add(p, p.relative_to(REPO).as_posix())
+                if p.is_file():
+                    add(p, p.relative_to(REPO).as_posix())
     raw = buf.getvalue()
     print(f"[bundle] {n} files, {len(raw) / 1024:.1f} KB zipped")
     return base64.b64encode(raw).decode("ascii")
@@ -109,7 +110,11 @@ def main():
                     help="cub: 1/10/20/50, scars: 10. Omit for the balanced SSB split.")
     ap.add_argument("--config", choices=list(CONFIG_MAPPING), default="Base")
     ap.add_argument("--epochs", type=int, default=None, help="default: SelEx per-dataset value (config.py)")
-    ap.add_argument("--num-workers", "--num_workers", dest="num_workers", type=int, default=4)
+    ap.add_argument("--num-workers", "--num_workers", dest="num_workers", type=int, default=2)
+    ap.add_argument("--test-eval-interval", dest="test_eval_interval", type=int, default=10)
+    ap.add_argument("--save-freq", dest="save_freq", type=int, default=10)
+    ap.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True,
+                    help="Safe AMP FP16 (backbone+proj fp16, losses fp32). Pass --no-fp16 for pure fp32.")
     ap.add_argument("--seed", type=int, default=1, help="SelEx reports seeds 1-3")
     ap.add_argument("--backbone", choices=list(BACKBONES), default="dinov2_reg4")
     ap.add_argument("--final-kmeans-seeds", dest="final_kmeans_seeds", default="0,1,2,3,4")
@@ -137,6 +142,8 @@ def main():
 
     runner_args = ["kaggle_run_selex.py", "--dataset-name", ds, "--config", a.config, "--seed", str(a.seed),
                    "--backbone", a.backbone, "--num-workers", str(a.num_workers),
+                   "--test-eval-interval", str(a.test_eval_interval), "--save-freq", str(a.save_freq),
+                   "--fp16" if a.fp16 else "--no-fp16",
                    "--final-kmeans-seeds", a.final_kmeans_seeds, "--run-name", run_name]
     if a.imb_ratio is not None:
         runner_args += ["--imb-ratio", str(a.imb_ratio)]

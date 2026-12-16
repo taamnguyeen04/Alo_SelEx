@@ -129,13 +129,17 @@ class SelexProtoTail:
 
     def zero_grad(self):
         if self.use_parts:
-            self.opt_part.zero_grad()
-            self.opt_gate.zero_grad()
+            self.opt_part.zero_grad(set_to_none=True)
+            self.opt_gate.zero_grad(set_to_none=True)
 
-    def step(self):
+    def step(self, scaler=None):
         if self.use_parts:
-            self.opt_part.step()
-            self.opt_gate.step()
+            if scaler is not None:
+                scaler.step(self.opt_part)
+                scaler.step(self.opt_gate)
+            else:
+                self.opt_part.step()
+                self.opt_gate.step()
 
     @torch.no_grad()
     def ema(self, epoch, class_labels, mask_lab):
