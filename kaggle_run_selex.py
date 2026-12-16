@@ -70,6 +70,9 @@ KMEANS_PYTORCH = "kmeans_pytorch @ git+https://github.com/subhadarship/kmeans_py
 _PSEUDO = ["--enable_pseudo_labeling", "True", "--pseudo_mode", "1", "--enable_novel_pseudo", "True"]
 CONFIG_MAPPING = {
     "Base":                [],
+    "EBV2":                ["--enable_eb_v2", "True"],
+    "EBV2_Hier":           ["--enable_eb_v2", "True", "--eb_use_fnm", "False"],
+    "EBV2_FNM":            ["--enable_eb_v2", "True", "--eb_use_hier", "False"],
     "XCE":                 ["--xce_weight", "0.5"],          # dose control: labelled CE on global evidence only
     "Pseudo":              _PSEUDO,
     "Prototype":           ["--use_parts", "True", "--ablate_adaptive_capacity", "True"],

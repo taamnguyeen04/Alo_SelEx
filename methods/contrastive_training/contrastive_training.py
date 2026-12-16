@@ -269,17 +269,26 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
         plugin.init_pseudo(train_loader, model)
     selex_unlab_weight = lambda L, U: L / (U + L)   # SelEx's own sampler weight (kept when pseudo samples are added)
 
+    eb_v2_on = bool(getattr(args, 'enable_eb_v2', False))
+    eb_use_hier = eb_v2_on and bool(getattr(args, 'eb_use_hier', True))
+    eb_use_fnm = eb_v2_on and bool(getattr(args, 'eb_use_fnm', True))
+    if eb_v2_on:
+        from prototail.ebward_v2 import apply_selex_fnm
+        print(f'[EB-V2] Enabled | mode={args.eb_mode} hier={"ON" if eb_use_hier else "OFF"} '
+              f'| fnm={"ON" if eb_use_fnm else "OFF"}', flush=True)
+
     for epoch in range(args.epochs):
         loss_record = AverageMeter()
         train_acc_record = AverageMeter()
 
         loss_cons_record = AverageMeter()
+        eb_fnm_record = AverageMeter()
         pt_meters = {}
 
         with torch.no_grad():
             if epoch%prototype_extraction_interval==0:
                 uq_index, all_preds, cluster_protos_list, preds_ind_list,  metrics= \
-                    extract_labeled_protos(model,  merge_train_loader, args=args)
+                    extract_labeled_protos(model,  merge_train_loader, args=args, epoch=epoch)
                 for i in range(len(preds_ind_list)):
                     preds_ind_list[i] = preds_ind_list[i].to(device).long()
                     cluster_protos_list[i] = cluster_protos_list[i].to(device)
@@ -397,6 +406,23 @@ def train( projection_head, model, train_loader, test_loader, unlabelled_train_l
                         confusion_factor.max() - confusion_factor.min() + 0.0000001)
             confusion_factor = confusion_factor / confusion_factor.sum(dim=1).clamp_min(1e-12)   # an all-zero row (NaN radii after an empty cluster) gave 0/0
             contrastive_logits, contrastive_labels, similarity= info_nce_logits(features=con_feats, confusion_factor=confusion_factor, args=args)
+            if eb_use_fnm:
+                l0_batch_cid = preds_ind_list[0][pos_in_merge]
+                if args.contrast_unlabel_only:
+                    contrastive_logits, similarity, fnm_frac = apply_selex_fnm(
+                        contrastive_logits, similarity,
+                        cluster_ids=l0_batch_cid[~mask_lab],
+                        n_views=args.n_views,
+                    )
+                else:
+                    contrastive_logits, similarity, fnm_frac = apply_selex_fnm(
+                        contrastive_logits, similarity,
+                        cluster_ids=l0_batch_cid,
+                        labeled_mask=mask_lab,
+                        known_targets=class_labels,
+                        n_views=args.n_views,
+                    )
+                eb_fnm_record.update(fnm_frac)
             contrastive_loss = LabelSmoothingLoss()(contrastive_logits, contrastive_labels, similarity, unsupervised_smoothing)
 
             f1n, f2n = features.chunk(2)
@@ -586,7 +612,7 @@ def to_loader_order(labels, l_mask):
     return out
 
 
-def extract_labeled_protos(model, train_loader, args):
+def extract_labeled_protos(model, train_loader, args, epoch=0):
     model.eval()
 
     all_feats = []
@@ -615,37 +641,67 @@ def extract_labeled_protos(model, train_loader, args):
     mask = mask.astype(bool)
     mask_cls = mask_cls.astype(bool)
     # -----------------------
-    # K-MEANS
+    # LEVEL-0 CLUSTERING (EB-Hier or SemiSupKMeans)
     # -----------------------
-    # print('Fitting K-Means...')
     all_feats = np.concatenate(all_feats)
-    l_feats = all_feats[mask]  # Get labelled set
-    u_feats = all_feats[~mask]  # Get unlabelled set
-    l_targets = targets[mask]  # Get labelled targets
-    u_targets = targets[~mask]  # Get unlabelled targets
-    n_samples =len(targets)
+    l_feats_np = all_feats[mask]  # Get labelled set
+    u_feats_np = all_feats[~mask]  # Get unlabelled set
+    l_targets_np = targets[mask]  # Get labelled targets
+    u_targets_np = targets[~mask]  # Get unlabelled targets
+    n_samples = len(targets)
 
-    if args.unbalanced: cluster_size=None
-    else: cluster_size=math.ceil(n_samples /(args.num_labeled_classes + args.num_unlabeled_classes))
-    kmeanssem = SemiSupKMeans(k=args.num_labeled_classes + args.num_unlabeled_classes, tolerance=1e-4,
-                              max_iterations=10, init='k-means++',
-                              n_init=1, random_state=None, n_jobs=None, pairwise_batch_size=1024,
-                              mode=None, protos=None,cluster_size=cluster_size)
+    use_eb_hier = bool(getattr(args, 'enable_eb_v2', False)) and bool(getattr(args, 'eb_use_hier', True))
+    if use_eb_hier:
+        from prototail.ebward_v2 import preserve_rng, semantic_eb_ward
+        t_eb = time.time()
+        with preserve_rng():
+            eb_res = semantic_eb_ward(
+                u_feats_np, l_feats_np, l_targets_np,
+                num_classes=args.num_labeled_classes + args.num_unlabeled_classes,
+                num_known=args.num_labeled_classes,
+                mode=getattr(args, 'eb_mode', 'cap_ward'),
+                kappa=float(getattr(args, 'eb_kappa', 1.5)),
+                overcluster_ratio=int(getattr(args, 'eb_overcluster_ratio', 2)),
+                seed=int(args.seed) + int(epoch),
+                n_init_fine=2,
+            )
+        all_preds_np = np.empty(n_samples, dtype=np.int64)
+        all_preds_np[mask] = l_targets_np.astype(np.int64)
+        all_preds_np[~mask] = eb_res['sem_u']
+        all_preds = torch.from_numpy(all_preds_np).to(device).long()
+        mask_cls = mask_cls[~mask]
+        preds = eb_res['sem_u']
+        all_acc, old_acc, new_acc = log_accs_from_preds(y_true=u_targets_np, y_pred=preds, mask=mask_cls,
+                                                        eval_funcs=args.eval_funcs,
+                                                        save_name=f'EB-Hier ({getattr(args, "eb_mode", "cap_ward")}) L0 Train ACC Unlabelled',
+                                                        print_output=True)
+        print(f'[EB-HIER ep{epoch}] D_U L0 All={all_acc:.4f} Old={old_acc:.4f} New={new_acc:.4f} ({time.time() - t_eb:.1f}s)', flush=True)
+        metrics["all_acc"], metrics["old_acc"], metrics["new_acc"] = all_acc, old_acc, new_acc
+        args._merge_mask_lab, args._merge_targets = mask, targets
+        prototype_higher = []
+        prototypes = torch.from_numpy(eb_res['macro_centroids']).to(device).float().clone()
+    else:
+        if args.unbalanced: cluster_size=None
+        else: cluster_size=math.ceil(n_samples /(args.num_labeled_classes + args.num_unlabeled_classes))
+        kmeanssem = SemiSupKMeans(k=args.num_labeled_classes + args.num_unlabeled_classes, tolerance=1e-4,
+                                  max_iterations=10, init='k-means++',
+                                  n_init=1, random_state=None, n_jobs=None, pairwise_batch_size=1024,
+                                  mode=None, protos=None,cluster_size=cluster_size)
 
-    l_feats, u_feats, l_targets, u_targets = (torch.from_numpy(x).to(device) for
-                                              x in (l_feats, u_feats, l_targets, u_targets))
+        l_feats, u_feats, l_targets, u_targets = (torch.from_numpy(x).to(device) for
+                                                  x in (l_feats_np, u_feats_np, l_targets_np, u_targets_np))
 
-    kmeanssem.fit_mix(u_feats, l_feats, l_targets)
-    all_preds = to_loader_order(kmeanssem.labels_, mask)
-    mask_cls=mask_cls[~mask]
-    preds = all_preds.cpu().numpy()[~mask]
-    all_acc, old_acc, new_acc = log_accs_from_preds(y_true=u_targets.cpu().numpy(), y_pred=preds, mask=mask_cls,
-                                                    eval_funcs=args.eval_funcs,
-                                                    save_name='SS-K-Means Train ACC Unlabelled', print_output=True)
-    metrics["all_acc"], metrics["old_acc"], metrics["new_acc"] = all_acc, old_acc, new_acc
-    args._merge_mask_lab, args._merge_targets = mask, targets   # selex-prototail-v1: sanity check of known-cluster ids
-    prototype_higher = []
-    prototypes = kmeanssem.cluster_centers_.to(device).float().clone()
+        kmeanssem.fit_mix(u_feats, l_feats, l_targets)
+        all_preds = to_loader_order(kmeanssem.labels_, mask)
+        mask_cls=mask_cls[~mask]
+        preds = all_preds.cpu().numpy()[~mask]
+        all_acc, old_acc, new_acc = log_accs_from_preds(y_true=u_targets.cpu().numpy(), y_pred=preds, mask=mask_cls,
+                                                        eval_funcs=args.eval_funcs,
+                                                        save_name='SS-K-Means Train ACC Unlabelled', print_output=True)
+        metrics["all_acc"], metrics["old_acc"], metrics["new_acc"] = all_acc, old_acc, new_acc
+        args._merge_mask_lab, args._merge_targets = mask, targets   # selex-prototail-v1: sanity check of known-cluster ids
+        prototype_higher = []
+        prototypes = kmeanssem.cluster_centers_.to(device).float().clone()
     n_labeled = args.num_labeled_classes
     n_novel = args.num_unlabeled_classes
     # Guard against empty level-0 clusters (long-tail splits): replace NaN centers with the side's
@@ -859,6 +915,39 @@ def final_eval(model, test_loader, args, plugin=None):
     for sp in ('du', 'test'):
         print(f'[FINAL — REPORT] {sp}: ' + ' | '.join(f"{k} {v['all']:.4f}/{v['old']:.4f}/{v['new']:.4f}"
                                                     for k, v in out['splits'][sp].items()), flush=True)
+    try:
+        from prototail.ebward_v2 import compute_effrank, eval_pillar1_split
+        er_du = compute_effrank(cls_tr[~m_tr])
+        er_te = compute_effrank(cls_te)
+        out['effrank'] = {'du': er_du, 'test': er_te}
+        print(f'[FINAL — EFFRANK] du={er_du:.4f} | test={er_te:.4f}', flush=True)
+        if bool(getattr(args, 'enable_eb_v2', False)) or bool(getattr(args, 'eb_final_eval', False)):
+            p1_seeds = tuple(seeds[:3]) if len(seeds) >= 3 else tuple(seeds)
+            xl_np = F.normalize(cls_tr[m_tr], dim=-1).numpy()
+            yl_np = y_tr[m_tr]
+            out['pillar1'] = {}
+            def _p1_eval_fn(yt, yp, mk):
+                return log_accs_from_preds(y_true=yt, y_pred=yp, mask=mk, eval_funcs=args.eval_funcs,
+                                           save_name='P1', print_output=False)
+            for sp, xf, yf in (('du', F.normalize(cls_tr[~m_tr], dim=-1).numpy(), y_tr[~m_tr]),
+                               ('test', F.normalize(cls_te, dim=-1).numpy(), y_te)):
+                p1 = eval_pillar1_split(
+                    xf, yf, xl_np, yl_np,
+                    args.num_classes, args.num_labeled_classes,
+                    _p1_eval_fn, seeds=p1_seeds,
+                )
+                out['pillar1'][sp] = p1
+                k10 = p1['knn10']
+                cw, ew, wd = p1['cap_ward'], p1['eb_ward'], p1['ward']
+                print(
+                    f'[FINAL — PILLAR1] {sp}: 10NN={k10["all"]:.2f} ({k10["old"]:.2f}/{k10["new"]:.2f}) | '
+                    f'CapWard={cw["all"]:.2f}±{cw["all_std"]:.2f} ({cw["old"]:.2f}/{cw["new"]:.2f}, Leak={cw["leak"]:.1f}%) | '
+                    f'EBWard={ew["all"]:.2f}±{ew["all_std"]:.2f} ({ew["old"]:.2f}/{ew["new"]:.2f}, Leak={ew["leak"]:.1f}%) | '
+                    f'Ward={wd["all"]:.2f}±{wd["all_std"]:.2f} ({wd["old"]:.2f}/{wd["new"]:.2f}, Leak={wd["leak"]:.1f}%)',
+                    flush=True,
+                )
+    except Exception as _exc:
+        print(f'[FINAL] WARN: Pillar 1 / EffRank eval failed: {_exc}', flush=True)
     with open(os.path.join(args.log_dir, 'final_metrics.json'), 'w', encoding='utf-8') as f:
         json.dump(out, f, indent=2)
     print(f"[FINAL] written {os.path.join(args.log_dir, 'final_metrics.json')}\n" + '=' * 70, flush=True)
@@ -971,6 +1060,15 @@ def build_parser():
     parser.add_argument('--novel_jaccard_th', type=float, default=0.6)
     parser.add_argument('--novel_agree_th', type=float, default=0.7)
     parser.add_argument('--novel_min_size', type=int, default=10)
+
+    # Pillar 2 v2 (EB-Ward / Cap-Ward): EB-Hier L0 replacement + Projection-Space EB-FNM
+    parser.add_argument('--enable_eb_v2', type=str2bool, default=False)
+    parser.add_argument('--eb_use_hier', type=str2bool, default=True)
+    parser.add_argument('--eb_use_fnm', type=str2bool, default=True)
+    parser.add_argument('--eb_mode', type=str, default='cap_ward', choices=['cap_ward', 'eb_ward', 'ward'])
+    parser.add_argument('--eb_kappa', type=float, default=1.5)
+    parser.add_argument('--eb_overcluster_ratio', type=int, default=2)
+    parser.add_argument('--eb_final_eval', type=str2bool, default=False)
     return parser
 
 
